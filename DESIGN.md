@@ -1,0 +1,222 @@
+# extstore design
+
+Goal: keep a directory such as `~/.cache` always mounted, with most of its
+bulk on an external drive, a bounded working set on the internal drive, and
+no breakage when the external drive is unplugged.
+
+## Layout
+
+Each mount has a name (`--name`, default derived from the mount point:
+`~/.cache` → `cache`).
+
+```
+~/.cache                                        <- the mount (macFUSE, libfuse3 high-level API)
+~/Library/Application Support/extstore/cache/
+    data/                                       <- internal backing tree ("local"), excluded from Time Machine
+    state/                                      <- external-uuid, journal.log; LRU index (planned)
+/Volumes/External/cache                         <- external backing tree ("external")
+```
+
+Application Support rather than `~/Library/Caches`: while the drive is
+unplugged the local tree can hold the only copy of recent writes, and the
+journal must match it, so it must not be somewhere cleanup tools and
+"Optimize Storage" feel free to empty. `data/` is excluded from Time
+Machine (cached bulk); `state/` is backed up. Both are on the same APFS
+volume as `$HOME`, so migrating an existing directory is a rename.
+
+## Semantics
+
+| Situation | Behaviour |
+|---|---|
+| Read, file local | served from local |
+| Read, file only external, drive mounted | served from external; copied to local ("promoted") after `--promote-after` opens, with `--max-local` |
+| Read, file only external, drive absent | ENOENT: a normal cache miss, so the tool downloads it again |
+| Write / truncate of file contents | lands on local (external-only files are copied up first); copied to the drive when the file is closed |
+| mkdir, symlink, link, chmod/utimes/xattrs of a local entry | done locally; copied to the drive |
+| chmod, chown, utimes, chflags, xattrs on an external-only entry | applied in place on the drive (no copy-up) |
+| Delete / rename, drive present | applied to both trees, drive first |
+| Delete / rename, drive absent | done locally; journaled for the drive, whose stale copies stay hidden until it has been applied (a delete there is recursive; a rename moves drive-only content along) |
+| Eject while a file on the drive is open | normal eject refused (volume busy); forced eject makes reads on that handle fail with EIO, the mount stays up |
+| Other volume mounted at the same path | ignored (volume UUID mismatch); the UUID is remembered in `state/external-uuid` across restarts |
+| Drive returns | journal replayed onto it in order; the local tree is authoritative |
+| Local over `--max-local` | least recently used files that are closed and identical on the drive are removed from local until under 90% of the limit; they stay readable from the drive |
+
+Showing files that exist only externally while the drive is absent was
+rejected: cache users treat ENOENT as a miss but usually crash on EIO.
+
+Metadata changes are applied in place because macOS itself generates them:
+renaming a file from a provenance-tracked process makes the kernel set
+`com.apple.provenance` on it, which would otherwise copy a multi-GB model
+onto the internal drive just to attach an 11-byte attribute.
+
+Directory listings are merged into a snapshot, so no descriptor on the
+drive stays open while a directory is open (Finder keeps directories open
+for a long time, which would block ejecting). The snapshot is taken each
+time a listing starts at offset 0 and never at `opendir`: macFUSE may serve
+a listing through a different open handle of the same directory, so an
+`opendir`-time snapshot can be used much later, after the directory changed
+(the stress test caught this as listings that missed just-created files).
+
+When the drive goes away, the kernel's cached entries for everything that
+was served from it are invalidated (`fuse_invalidate_path`). Otherwise the
+next access revalidates a cached vnode, and macFUSE reports the resulting
+"not found" as `ENXIO`. Disabling the name cache (`-o novncache`) also
+works but made metadata operations about 50× slower.
+
+## Write-back
+
+`src/journal.rs`, `src/writeback.rs`.
+
+The journal (`state/journal.log`) is an ordered queue of three kinds of
+entry:
+
+* **push p** – make the drive's copy of `p` match the local one. Recorded
+  when a written file is closed (under its *current* name, via
+  `F_GETPATH`, so renames while open are handled), and for mkdir, symlink,
+  link and local metadata changes. Applied by copying whatever is local at
+  replay time, so a push for something since deleted or renamed is a no-op.
+  Repeated pushes of a path coalesce.
+* **remove p** – recursively delete `p` on the drive.
+* **rename a b** – rename on the drive, so drive-only content moves along.
+  A rename also moves pending pushes below `a` to `b`, after the rename.
+
+Removes and renames are journaled when the drive is absent, when the path
+already has pending entries (to keep order), and whenever the drive might
+have vanished during the operation: the presence flag lags by up to a
+second, and an `ENOENT` from a vanished volume must not be mistaken for
+"the drive never had it". Replay is idempotent, so journaling one entry too
+many is always safe. Until applied, removes and renames hide the drive
+paths they cover from lookups and listings, so deleted files do not
+reappear.
+
+A worker thread applies entries in order while the drive is present, each
+after a 300 ms debounce:
+
+* files are copied (`copyfile`, data and metadata) to a hidden temp name
+  next to the destination and renamed into place;
+* if the local file changed during the copy, the copy is discarded and
+  retried; if it was deleted or renamed meanwhile, the copy is taken back
+  out;
+* if the drive disappears, the entry stays queued; other failures are
+  retried with back-off and dropped after 5 attempts so one bad entry
+  cannot block the queue.
+
+The log is appended without fsync and emptied when the queue drains.
+Losing its tail in a crash means a file may not be copied out (it is still
+local, and eviction will check the drive's copy itself) or a deleted file
+reappears from the drive; for a cache both are harmless.
+
+## Size limit
+
+`src/lru.rs`. With `--max-local SIZE` (which requires `--external`):
+
+* **Eviction.** An evictor thread checks the local tree's allocated size
+  every `--evict-interval` seconds (default 30) and whenever writes finish
+  or the journal drains. Over the limit, it removes files in order of
+  recency (latest of atime, mtime and the last open through the mount)
+  until usage is under 90% of the limit. A file is only removed if the
+  drive is connected, no journal entry is pending for it, it is not open
+  through the mount, and the drive's copy has the same size and
+  modification time (within 2 s, for drives with coarse timestamps).
+* **Opens vs eviction.** Opening a local file and registering it as open
+  happen under the same lock the evictor holds while it checks and removes
+  a file, so nothing is evicted out from under a new open. If the local
+  copy disappears between lookup and open, the open retries and gets the
+  drive's identical copy.
+* **Healing.** A local file whose drive copy is missing or different, with
+  no journal entry to fix that (a journal tail lost in a crash, or files
+  that were already in the local tree before extstore was set up), is
+  queued for write-back instead of being evicted.
+* **Promotion.** A drive-only file opened for reading `--promote-after`
+  times (default 2; 0 disables) and no larger than a tenth of the limit is
+  copied to the local tree in the background, so frequently used files
+  survive unplugging. Promoted copies are clean, so eviction can take them
+  back out.
+* Writes never fail because of the limit. Files not yet on the drive stay
+  local, so the limit can be exceeded while the drive is unplugged (logged
+  once).
+
+## Darwin specifics
+
+* Darwin extensions are on: `fuse_darwin_attr` (birth time, flags),
+  a single `setattr`, positional xattrs, `struct statfs`.
+* `com.apple.*` xattrs are stored as `org.apple.*` on backing files (as in
+  macFUSE's loopback demo) so quarantine and provenance handling on the
+  backing volume does not interfere. Unlike the demo, `listxattr` maps
+  them back to `com.apple.*` and hides the backing file's own `com.apple.*`
+  attributes, so names round-trip and nothing is listed twice.
+* The external drive is identified by volume UUID, not by mount path: pinned
+  with `--external-uuid`, or learned on first sight and kept in
+  `state/external-uuid` (delete it to switch drives). Presence is polled
+  once a second; DiskArbitration callbacks can replace that later.
+* Backend: macFUSE's kernel extension by default; `-o backend=fskit` once
+  the FSKit backend is solid enough. Both work through libfuse3, so the
+  code does not change.
+
+## Setup and the LaunchAgent
+
+`extstore setup` prepares the folder and writes
+`~/Library/LaunchAgents/local.extstore.NAME.plist`. Its ProgramArguments
+are the canonical path of the running binary followed by a complete mount
+command line (`--name`, any `--local`/`--state`, `--external`, the drive
+UUID if pinned, the limit in bytes, `-o` options, `-f`, mount point), so
+the agent never depends on defaults that could change. RunAtLoad starts it
+at login; KeepAlive `{SuccessfulExit: false}` restarts it after a crash but
+not after a clean unmount (fuse_main returns 0), so `umount ~/.cache` stays
+unmounted until the next login or `launchctl kickstart`. stdout/stderr go
+to `state/extstore.log` with `RUST_LOG=info`. `status` reads the plist,
+the mount table, the drive folder and the journal; it never calls
+launchctl, so it works the same for agents that are not loaded.
+
+Mount points and the files under them:
+
+* A symlink at the mount point is replaced with an empty folder; its
+  target is not touched.
+* Existing contents are moved into the internal copy with `rename` (the
+  internal copy must be on the same volume, so this is instant and never
+  copies data), directories merged, and every moved path queued as a push.
+  When both sides have the same file, the incoming one wins: it is what was
+  in the folder the user saw.
+* `state/mountpoint` records the folder a mount has used. A later mount
+  that finds files in that folder knows they were written while it was
+  not running (a launchd restart gap, or before login) and adopts them the
+  same way. A non-empty folder that was never a mount point is refused, so
+  a mistyped path cannot hide anything.
+* A daemon killed with SIGKILL leaves a dead mount (listed in the mount
+  table, every access fails with ENXIO/ENOTCONN). On start, a mount point
+  that is in the mount table but whose root fails with one of those errors
+  is cleared with `unmount(MNT_FORCE)`; a mount that answers is never
+  touched, and the mount refuses to start on it.
+
+## Milestones
+
+1. **Passthrough** onto the local tree. *(done)*
+2. **Union reads**: local, then external; copy-up; parents recreated
+   locally for writes; drive presence monitoring by volume UUID; default
+   layout under Application Support. *(done; `cargo test`)*
+3. **Write-back journal**: op log, replay worker, tombstones. *(done)*
+4. **LRU limit and promotion**: access tracking, eviction, background
+   copy-in of frequently read external files. *(done)*
+5. **launchd agent** and migration helper for an existing directory:
+   `setup`/`status`/`remove`, adoption of files written while unmounted,
+   dead-mount recovery. *(done)*
+
+## Known gaps
+
+* The agent records the binary's path at setup time; moving or deleting
+  the binary breaks the agent until `setup` is run again.
+* Setup does not detect programs that have files open in the folder being
+  moved; quit them first.
+
+* Presence is polled once a second. DiskArbitration would report an eject
+  before the volume goes away, which would close the window in which
+  operations race a vanishing drive and could delay an eject until an
+  in-flight copy finishes.
+* A forced eject in the middle of a copy can leave a hidden
+  `.extstore-copyup.*` temp file on the drive (never shown, but it takes
+  space); nothing cleans these up yet.
+* Hard links become separate files on the drive.
+* Each eviction pass walks the whole local tree; fine for tens of
+  thousands of files, but an index would scale better.
+* Access counts for promotion and open-through-the-mount times live in
+  memory only, so after a restart recency falls back to atime/mtime.

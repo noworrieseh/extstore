@@ -1,0 +1,530 @@
+//! Test harness for mount-level tests.
+//!
+//! Each test gets its own directory `testdata/<name>/` inside the project:
+//!
+//! ```text
+//! testdata/<name>/
+//!   drive.sparseimage     the fake external drive (APFS, created per test)
+//!   drive/                where the image is mounted (not /Volumes)
+//!   local/  state/        extstore's internal tree and state
+//!   mnt/                  the extstore mount
+//!   home/                 fake $HOME for default-layout tests
+//!   extstore*.log         daemon output
+//! ```
+//!
+//! Nothing outside the project directory is touched. Everything is unmounted
+//! and removed when the fixture is dropped (set `EXTSTORE_KEEP=1` to keep
+//! the directory). Tests skip themselves when macFUSE is not installed or
+//! `EXTSTORE_SKIP_MOUNT_TESTS` is set.
+
+#![allow(dead_code)]
+
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// Longer than the presence poll (1 s) plus the kernel attr/entry cache (1 s).
+pub const POLL: Duration = Duration::from_millis(2500);
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_extstore");
+
+/// Mount point of the filesystem containing `p`, if `p` exists.
+pub fn mount_root(p: &Path) -> Option<PathBuf> {
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    let m = unsafe { CStr::from_ptr(s.f_mntonname.as_ptr()) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(m.to_bytes())))
+}
+
+/// True if something is mounted exactly at `p`.
+pub fn is_mounted(p: &Path) -> bool {
+    mount_root(p).as_deref() == Some(p)
+}
+
+fn run(cmd: &mut Command) -> bool {
+    cmd.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Attach `image` at `mountpoint` (retrying briefly).
+pub fn hdi_attach(mountpoint: &Path, image: &Path) -> bool {
+    for _ in 0..5 {
+        if run(Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-noverify", "-quiet", "-mountpoint"])
+            .arg(mountpoint)
+            .arg(image))
+            && is_mounted(mountpoint)
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(500));
+    }
+    false
+}
+
+/// Whole-disk devices (`/dev/diskN`) of attached images whose file is
+/// under `root`, mounted or not.
+pub fn images_under(root: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("/usr/bin/hdiutil").arg("info").output() else { return Vec::new() };
+    let root = root.to_string_lossy().into_owned();
+    let mut devs = Vec::new();
+    let mut ours = false;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(path) = line.strip_prefix("image-path") {
+            let path = path.trim_start_matches([' ', ':']);
+            ours = path.starts_with(&root);
+        } else if ours && line.starts_with("/dev/disk") {
+            devs.push(line.split_whitespace().next().unwrap().to_string());
+            ours = false; // the first device listed is the whole disk
+        }
+    }
+    devs
+}
+
+/// Force-detach whatever is attached at `mountpoint` ("yank the cable").
+pub fn hdi_force_detach(mountpoint: &Path) -> bool {
+    run(Command::new("/usr/bin/hdiutil").args(["detach", "-quiet", "-force"]).arg(mountpoint))
+}
+
+/// Small deterministic PRNG (xorshift64*), so failures can be replayed
+/// from the printed seed.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// Uniform in 0..n (n > 0).
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    pub fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// Seed from `var`, or from the clock; printed so a failure can be replayed.
+pub fn seed_from_env(var: &str) -> u64 {
+    let seed = std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    });
+    eprintln!("{var}={seed}");
+    seed
+}
+
+pub fn usize_from_env(var: &str, default: usize) -> usize {
+    std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+fn skip_reason() -> Option<&'static str> {
+    if std::env::var_os("EXTSTORE_SKIP_MOUNT_TESTS").is_some() {
+        return Some("EXTSTORE_SKIP_MOUNT_TESTS is set");
+    }
+    if !Path::new("/Library/Filesystems/macfuse.fs").exists() {
+        return Some("macFUSE is not installed");
+    }
+    if !Path::new("/usr/bin/hdiutil").exists() {
+        return Some("hdiutil not found");
+    }
+    None
+}
+
+/// Poll `f` until it returns true or `timeout` passes.
+pub fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if f() {
+            return true;
+        }
+        if t0.elapsed() > timeout {
+            return false;
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// How long write-back may take in tests.
+pub const WRITEBACK: Duration = Duration::from_secs(20);
+
+/// Contents of `p`, or None if unreadable.
+pub fn try_read(p: impl AsRef<Path>) -> Option<Vec<u8>> {
+    fs::read(p).ok()
+}
+
+/// Copy-up / write-back temp files anywhere under `dir`.
+pub fn temp_leftovers(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with(".extstore-copyup.") {
+                out.push(p.clone());
+            }
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Read a whole file as a String (panics with the path on failure).
+pub fn read(p: impl AsRef<Path>) -> String {
+    let p = p.as_ref();
+    fs::read_to_string(p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+pub fn write(p: impl AsRef<Path>, s: &str) {
+    let p = p.as_ref();
+    fs::write(p, s).unwrap_or_else(|e| panic!("write {}: {e}", p.display()))
+}
+
+/// Sorted names in a directory, joined by spaces.
+pub fn listing(dir: impl AsRef<Path>) -> String {
+    let dir = dir.as_ref();
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v.join(" ")
+}
+
+pub struct Fixture {
+    pub root: PathBuf,
+    pub image: PathBuf,
+    pub drive: PathBuf,
+    pub local: PathBuf,
+    pub state: PathBuf,
+    pub mnt: PathBuf,
+    pub home: PathBuf,
+    daemon: Option<(Child, PathBuf)>,
+    pub log: PathBuf,
+}
+
+impl Fixture {
+    /// Fresh `testdata/<name>/` with a new test drive image attached.
+    /// Returns `None` (after printing why) if mount tests cannot run here.
+    pub fn new(name: &str) -> Option<Self> {
+        if let Some(why) = skip_reason() {
+            eprintln!("skipping {name}: {why}");
+            return None;
+        }
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        fs::create_dir_all(&testdata).unwrap();
+        let root = testdata.canonicalize().unwrap().join(name);
+        Self::clear_leftovers(&root);
+
+        let fx = Fixture {
+            image: root.join("drive.sparseimage"),
+            drive: root.join("drive"),
+            local: root.join("local"),
+            state: root.join("state"),
+            mnt: root.join("mnt"),
+            home: root.join("home"),
+            log: root.join("extstore.log"),
+            daemon: None,
+            root,
+        };
+        for d in [&fx.drive, &fx.local, &fx.mnt, &fx.home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fx.create_image(&fx.image);
+        assert!(fx.attach(&fx.image), "cannot attach {}", fx.image.display());
+        fs::create_dir_all(fx.ext()).unwrap();
+        Some(fx)
+    }
+
+    /// Mount points currently under `root`.
+    fn mounts_under(root: &Path) -> Vec<String> {
+        let Ok(out) = Command::new("/sbin/mount").output() else { return Vec::new() };
+        let prefix = format!(" on {}/", root.display());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let i = line.find(&prefix)?;
+                let rest = &line[i + 4..];
+                Some(rest[..rest.find(" (")?].to_string())
+            })
+            .collect()
+    }
+
+    /// Unmount anything a crashed earlier run left under `root`, then remove
+    /// it. Never removes a directory that still has something mounted in it.
+    fn clear_leftovers(root: &Path) {
+        if !root.exists() {
+            return;
+        }
+        // FUSE mounts first (they may sit on top of nothing else), then images.
+        for mp in Self::mounts_under(root) {
+            run(Command::new("/sbin/umount").arg(&mp));
+        }
+        for mp in Self::mounts_under(root) {
+            run(Command::new("/usr/bin/hdiutil").args(["detach", "-force", &mp]));
+            run(Command::new("/sbin/umount").arg("-f").arg(&mp));
+        }
+        // `umount -f` can remove a volume but leave its image attached.
+        for dev in images_under(root) {
+            run(Command::new("/usr/bin/hdiutil").args(["detach", "-force", "-quiet", &dev]));
+        }
+        let left = Self::mounts_under(root);
+        if left.is_empty() {
+            let _ = fs::remove_dir_all(root);
+        } else {
+            eprintln!("not removing {}: still mounted: {left:?}", root.display());
+        }
+    }
+
+    /// The external tree: `drive/cache`.
+    pub fn ext(&self) -> PathBuf {
+        self.drive.join("cache")
+    }
+
+    pub fn create_image(&self, path: &Path) {
+        if path.exists() {
+            return;
+        }
+        assert!(
+            run(Command::new("/usr/bin/hdiutil").args(["create", "-quiet", "-size", "256m", "-type", "SPARSE", "-fs", "APFS", "-volname", "TestDrive"]).arg(path)),
+            "hdiutil create {} failed",
+            path.display()
+        );
+    }
+
+    /// Attach `image` at `drive/` ("plug in").
+    pub fn attach(&self, image: &Path) -> bool {
+        hdi_attach(&self.drive, image)
+    }
+
+    /// Detach the drive normally ("eject"), retrying briefly in case
+    /// Spotlight or fseventsd hold it for a moment.
+    pub fn detach(&self) -> bool {
+        for _ in 0..5 {
+            if run(Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(&self.drive)) {
+                return true;
+            }
+            sleep(Duration::from_secs(1));
+        }
+        false
+    }
+
+    /// One normal detach attempt, no retries.
+    pub fn try_detach_once(&self) -> bool {
+        run(Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(&self.drive))
+    }
+
+    pub fn force_detach(&self) -> bool {
+        hdi_force_detach(&self.drive)
+    }
+
+    /// Volume UUID of whatever is attached at `drive/`.
+    pub fn drive_uuid(&self) -> String {
+        let out = Command::new("/usr/sbin/diskutil").arg("info").arg(&self.drive).output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Volume UUID:").map(|u| u.trim().to_string()))
+            .expect("no Volume UUID in diskutil output")
+    }
+
+    /// Start extstore in the foreground on `mountpoint` with `args`, plus
+    /// extra environment, logging to `log`. Waits for the mount.
+    pub fn start_at(&mut self, mountpoint: &Path, args: &[&str], env: &[(&str, &Path)], log: &Path) {
+        let mut full: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        full.push("-f".into());
+        full.push(mountpoint.to_str().unwrap().into());
+        self.start_raw(&full, env, log, mountpoint);
+    }
+
+    /// Run extstore with exactly `args` (e.g. a LaunchAgent's
+    /// ProgramArguments minus the program) and wait for `mountpoint`.
+    pub fn start_raw(&mut self, args: &[String], env: &[(&str, &Path)], log: &Path, mountpoint: &Path) {
+        assert!(self.daemon.is_none(), "extstore already running");
+        let logf = fs::File::create(log).unwrap();
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .stdout(logf.try_clone().unwrap())
+            .stderr(logf);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("spawn extstore");
+        self.daemon = Some((child, mountpoint.to_path_buf()));
+        let t0 = Instant::now();
+        // A dead mount left by a killed daemon still shows in the mount
+        // table, so also require the root to be readable.
+        while !(is_mounted(mountpoint) && fs::read_dir(mountpoint).is_ok()) {
+            if t0.elapsed() > Duration::from_secs(15) {
+                panic!("mount did not appear:\n{}", fs::read_to_string(log).unwrap_or_default());
+            }
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Start with the standard test layout: local/, state/, drive/cache, mnt/.
+    pub fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    /// Like `start`, with extra extstore arguments.
+    pub fn start_with(&mut self, extra: &[&str]) {
+        let (local, state, ext, mnt, log) = (
+            self.local.clone(),
+            self.state.clone(),
+            self.ext(),
+            self.mnt.clone(),
+            self.log.clone(),
+        );
+        let mut args = vec![
+            "--name", "test",
+            "--local", local.to_str().unwrap(),
+            "--state", state.to_str().unwrap(),
+            "--external", ext.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        self.start_at(&mnt, &args, &[], &log);
+    }
+
+    /// Allocated bytes and names of regular files in the local tree.
+    pub fn local_usage(&self) -> (u64, Vec<String>) {
+        use std::os::unix::fs::MetadataExt;
+        let mut total = 0;
+        let mut names = Vec::new();
+        let mut stack = vec![self.local.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_dir() {
+                    stack.push(e.path());
+                } else if md.is_file() {
+                    total += md.blocks() * 512;
+                    names.push(e.path().strip_prefix(&self.local).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        names.sort();
+        (total, names)
+    }
+
+    /// Simulate a crash: SIGKILL the daemon, leaving its mount behind.
+    pub fn kill9(&mut self) {
+        if let Some((mut c, _)) = self.daemon.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Wait for the daemon to exit on its own (e.g. after `extstore remove`).
+    pub fn wait_exit(&mut self, timeout: Duration) -> bool {
+        let Some((c, _)) = &mut self.daemon else { return true };
+        let t0 = Instant::now();
+        while t0.elapsed() < timeout {
+            if let Ok(Some(_)) = c.try_wait() {
+                self.daemon = None;
+                return true;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Run the extstore CLI (not a mount) with `HOME` set to the fake home.
+    pub fn cli(&self, args: &[&str]) -> std::process::Output {
+        Command::new(BIN)
+            .env("HOME", &self.home)
+            .env("RUST_LOG", "warn")
+            .args(args)
+            .output()
+            .expect("running extstore")
+    }
+
+    pub fn daemon_alive(&mut self) -> bool {
+        match &mut self.daemon {
+            Some((c, _)) => c.try_wait().map(|s| s.is_none()).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Unmount and wait for the daemon to exit. Returns true if it exited
+    /// on its own after the unmount.
+    pub fn stop(&mut self) -> bool {
+        let Some((mut child, mp)) = self.daemon.take() else { return true };
+        // A normal unmount can be refused for a moment ("Resource busy",
+        // e.g. while Spotlight looks at a new volume): retry for a while.
+        let t0 = Instant::now();
+        let mut last_err = String::new();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if is_mounted(&mp) {
+                match Command::new("/sbin/umount").arg(&mp).output() {
+                    Ok(o) if !o.status.success() => last_err = String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                    _ => {}
+                }
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                return true;
+            }
+            sleep(Duration::from_millis(250));
+        }
+        eprintln!(
+            "extstore did not exit after unmount (still mounted: {}; last umount error: {last_err:?})",
+            is_mounted(&mp)
+        );
+        run(Command::new("/sbin/umount").arg("-f").arg(&mp));
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+
+    pub fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// True once every journaled change has been written to the drive.
+    pub fn journal_drained(&self) -> bool {
+        fs::metadata(self.state.join("journal.log")).map(|m| m.len() == 0).unwrap_or(true)
+    }
+
+    /// Wait until the journal is drained (panics with the log if not).
+    pub fn wait_drained(&self) {
+        assert!(
+            wait_for(WRITEBACK, || self.journal_drained()),
+            "write-back did not finish; journal:\n{}\nlog:\n{}",
+            fs::read_to_string(self.state.join("journal.log")).unwrap_or_default(),
+            self.log_text()
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop();
+        if is_mounted(&self.drive) {
+            self.force_detach();
+        }
+        if std::env::var_os("EXTSTORE_KEEP").is_some() {
+            eprintln!("kept {}", self.root.display());
+        } else {
+            Self::clear_leftovers(&self.root);
+        }
+    }
+}
