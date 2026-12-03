@@ -106,6 +106,24 @@ pub fn remember_mountpoint(state: &Path, mp: &Path) -> io::Result<()> {
     std::fs::write(mountpoint_marker(state), v)
 }
 
+/// `state/mount-info`: how the mount was last started, for `extstore pin`
+/// and `pins` (which find a mount from a path, not from its agent).
+pub fn mount_info_file(state: &Path) -> PathBuf {
+    state.join("mount-info")
+}
+
+pub fn write_mount_info(p: &Paths, a: &MountArgs) -> io::Result<()> {
+    let mut s = format!("name={}\nlocal={}\n", p.name, absolute(&p.local)?.display());
+    if let Some(e) = &a.external {
+        s += &format!("external={}\n", absolute(e)?.display());
+    }
+    s += &format!("min-free={}\n", a.min_free);
+    if let Some(m) = a.max_local {
+        s += &format!("max-local={m}\n");
+    }
+    std::fs::write(mount_info_file(&p.state), s)
+}
+
 fn dir_is_empty(p: &Path) -> bool {
     std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(true)
 }
@@ -153,6 +171,7 @@ fn agent_args(a: &MountArgs, p: &Paths, external: &Path) -> io::Result<Vec<Strin
     }
     v.extend(["--evict-interval".into(), a.evict_interval.to_string()]);
     v.extend(["--promote-after".into(), a.promote_after.to_string()]);
+    v.extend(["--min-free".into(), a.min_free.to_string()]);
     for o in &a.options {
         v.extend(["-o".into(), o.clone()]);
     }
@@ -237,6 +256,11 @@ pub fn setup(a: SetupArgs) -> ExitCode {
     if let Err(e) = remember_mountpoint(&p.state, &mp) {
         return fail(format!("writing state: {e}"));
     }
+    let mut info_args = m.clone();
+    info_args.external = Some(ext.clone());
+    if let Err(e) = write_mount_info(&p, &info_args) {
+        return fail(format!("writing state: {e}"));
+    }
 
     let args = match agent_args(m, &p, &ext) {
         Ok(a) => a,
@@ -252,8 +276,9 @@ pub fn setup(a: SetupArgs) -> ExitCode {
     println!("  internal copy   {}{}", p.local.display(), if moved > 0 { format!(" ({moved} existing entries moved in)") } else { String::new() });
     println!("  external        {}", ext.display());
     if let Some(l) = m.max_local {
-        println!("  limit           {} MB", l >> 20);
+        println!("  limit           {} MB (pinned files not counted)", l >> 20);
     }
+    println!("  min free        {} MB (when copying pinned files in)", m.min_free >> 20);
     println!("  agent           {}", plist.display());
     println!("  log             {}", p.state.join("extstore.log").display());
     if a.no_load {
@@ -314,7 +339,7 @@ pub fn remove(a: RemoveArgs) -> ExitCode {
 }
 
 /// Paths of an installed agent, from its arguments.
-fn resolve_from_args(home: &Path, args: &[String]) -> Paths {
+pub fn resolve_from_args(home: &Path, args: &[String]) -> Paths {
     let name = agent::arg_value(args, "--name").unwrap_or("").to_string();
     let base = config::support_root(home).join(&name);
     let local = agent::arg_value(args, "--local").map(PathBuf::from);
@@ -402,6 +427,9 @@ pub fn status(a: StatusArgs) -> ExitCode {
         println!("  external        {ext}  ({drive})");
         println!("  internal copy   {}  ({files} files, {} MB{limit})", p.local.display(), bytes >> 20);
         println!("  pending         {pending} change(s) not yet on the drive");
+        if let Some(s) = crate::pincmd::summary(&p.state, &p.local, Some(Path::new(ext))) {
+            println!("  pins            {s}");
+        }
         println!("  agent           {}", plist.display());
         println!("  log             {}", p.state.join("extstore.log").display());
     }

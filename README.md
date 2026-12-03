@@ -4,7 +4,7 @@ A macFUSE filesystem that keeps a directory (e.g. `~/.cache`) always
 available while storing its bulk on an external drive. See
 [DESIGN.md](DESIGN.md).
 
-**Status:** milestone 5 (all planned milestones done). Reads come from the internal tree, then the
+**Status:** milestone 6 (all planned milestones done). Reads come from the internal tree, then the
 external drive while it is connected; changes land on the internal tree and
 are copied to the drive (right away, or when it is plugged back in).
 Deletes and renames made while the drive was away are applied to it when it
@@ -12,7 +12,9 @@ returns. With `--max-local`, the least recently used files that are safely
 on the drive are removed from the internal copy to stay under the limit,
 and drive files that keep being read are copied back. `extstore setup`
 moves an existing folder in and installs a LaunchAgent that mounts it at
-login and restarts it if it crashes.
+login and restarts it if it crashes. Pinned files and folders (`extstore
+pin`, or the `org.extstore.pinned` xattr) always stay on the internal drive
+and do not count toward the limit.
 
 ## Commands
 
@@ -20,6 +22,9 @@ login and restarts it if it crashes.
 extstore setup --external DIR [--max-local SIZE] [mount options] MOUNTPOINT
 extstore status [NAME]
 extstore remove NAME
+extstore pin PATH...                       # keep on the internal drive
+extstore unpin PATH...
+extstore pins [NAME|PATH] [--paths [-0] | --json | --prune]
 extstore [mount] [options] MOUNTPOINT      # mount directly (what the agent runs)
 ```
 
@@ -44,6 +49,41 @@ not yet on the drive. It only reads files; it does not ask launchd.
 the plist. The internal copy and the drive folder are left in place; the
 mount point becomes an ordinary empty folder.
 
+### Pins
+
+`pin` keeps files or folders on the internal drive: they are never
+evicted, do not count toward `--max-local`, and anything under them that is
+only on the drive is copied in (as long as at least `--min-free` stays free
+on the internal drive). A pinned folder covers everything below it,
+including files created later. Paths need not exist yet, and the mount need
+not be running. The xattr does the same from inside the mount:
+
+```sh
+extstore pin ~/.cache/huggingface/hub/models--foo
+xattr -w org.extstore.pinned 1 ~/.cache/huggingface/hub/models--foo   # same
+xattr -p org.extstore.pinned ~/.cache/huggingface/hub/models--foo/x   # "1", or "inherited"
+extstore unpin ~/.cache/huggingface/hub/models--foo                    # or xattr -d
+```
+
+`pins` lists them for every mount, one mount (by name or mount point), or
+a folder in one:
+
+```
+$ extstore pins ~/.cache
+PIN                                LOCAL  DRIVE ONLY       STATE
+huggingface/hub/models--foo      12.4 GB  -                complete
+pip/wheels                        340 MB  2 files, 1.1 GB  copying in
+3 pins · 12.7 GB local (not counted toward the 20.0 GB limit) · 1.1 GB still to copy in
+```
+
+`--paths` prints just the absolute paths (`-0` for NUL-separated),
+`--json` everything, and `--prune` removes pins whose path no longer exists
+on either drive. From inside the mount, `xattr -p org.extstore.pins
+~/.cache` lists them too. Pins follow paths: replacing a pinned file keeps
+the pin, renaming it through the mount moves the pin, and deleting it does
+not remove the pin. The commands find the mount from the path; for a mount
+outside the default location without an agent, pass `--state DIR`.
+
 A mount also looks after itself:
 
 * if a previous run was killed and left a dead mount behind, it is cleared
@@ -62,6 +102,7 @@ A mount also looks after itself:
 | `--max-local SIZE` | none | limit for the internal copy, e.g. `20G` (needs `--external`) |
 | `--promote-after N` | 2 | copy a drive-only file to the internal copy after N opens (0 = never; files over a tenth of the limit never) |
 | `--evict-interval SECS` | 30 | how often the limit is checked (also after writes) |
+| `--min-free SIZE` | 1G | keep this much free on the internal drive when copying pinned files in |
 | `--external-uuid UUID` | learned | only accept this volume (`diskutil info`) |
 | `--name`, `--local`, `--state` | derived | see Locations |
 | `-f`, `-d`, `-o OPT` | | foreground, libfuse debug, macFUSE mount options |
@@ -75,8 +116,16 @@ A mount also looks after itself:
 ## Build
 
 ```sh
-cargo build --release
+make                 # cargo build --release
+make test            # everything (see Testing); make test-unit, make test-pins, ...
+make install         # target/release/extstore -> ~/.local/bin/extstore
+make uninstall
 ```
+
+`make install PREFIX=/usr/local` (or `BINDIR=...`) installs elsewhere;
+`DESTDIR` is honoured. A LaunchAgent runs the binary from the path it had
+when `extstore setup` ran, so run `setup` with the installed binary. A
+running mount keeps using the old build until it is restarted.
 
 `build.rs` finds libfuse3 through pkg-config (adding
 `/usr/local/lib/pkgconfig` to the search path), generates bindings with
@@ -108,12 +157,13 @@ runs everything:
 
 | Suite | What it checks |
 |---|---|
-| unit tests (`src/`) | size/name/UUID parsing, path helpers, xattr name mapping, journal encoding/coalescing/persistence, eviction version check, promotion threshold, open-file table |
+| unit tests (`src/`) | size/name/UUID parsing, path helpers, xattr name mapping, journal encoding/coalescing/persistence, eviction version check, promotion threshold, open-file table, pin rules (covering, add/remove, renames, file format, edits seen across processes), size formatting |
 | `tests/external_drive.rs` | merged view, copy-up, in-place metadata, unlink/rename/rmdir; unplug and replug; forced eject with a file open; another volume at the drive's path (also after a restart); default Application Support layout and Time Machine exclusion |
 | `tests/fsx.rs` | fsx-style data integrity: random writes, reads, truncates, mmap reads, fsyncs and reopens checked against an in-memory model, on a new local file, on a file copied up from the drive, and random reads of a drive-only file |
 | `tests/write_back.rs` | changes reach a connected drive (files, dirs, symlinks, chmod, appends to drive files); a file renamed while open is written back under its new name; offline writes, deletes, renames and `rm -rf` applied on replug with stale drive copies hidden meanwhile; a drive-only directory renamed offline keeps its contents; the journal survives a restart |
 | `tests/evict.rs` | the limit is kept and evicted files stay readable; least recently used goes first; files not yet on the drive are never evicted (and are once written back); open files are not evicted; drive files read twice are promoted and survive unplugging; no promotion without a limit; 4 writers and 4 readers under a 1 MB limit (thousands of evictions and promotions, every read checked); writers and readers under a 512 KB limit while the drive is force-ejected over and over |
 | `tests/setup.rs` | `setup` moves an existing folder in, writes a valid agent, and the agent's own arguments mount it with the files reaching the drive; `status` and `remove`; a symlink to the drive replaced by a folder; refusing a file; refusing an unknown non-empty folder; files written while unmounted adopted (and winning); restart after `kill -9` clears the dead mount. Run with the fake home and `--no-load`, so launchd is never involved |
+| `tests/pins.rs` | pinned files are never evicted and not counted toward the limit, and count again once unpinned; the xattr values (`1`, `inherited`, the root's list) and that nothing is stored on backing files; pinning copies drive-only folders in, also when pinned while the drive is away; pins survive rename-over, move with renames, outlast deletes, and `--prune` drops them; the command and the xattr follow the same rules; the mount is found from a path with the default layout, also when not running; `--min-free` holds copy-in back |
 | `tests/stress.rs` | 8 concurrent workers (create, append, read, rename, unlink, mkdir/rmdir, readdir checked against per-worker models, plus reads of drive-only files) with the drive steady, and while it is force-ejected and re-attached under them; afterwards the drive must match every worker's model exactly. Also 8 threads racing to copy up the same file |
 
 Each mount test works in its own `testdata/<test>/` with its own disk image,
@@ -196,10 +246,10 @@ Settings → General → Login Items & Extensions).
 ## Intended use for ~/.cache
 
 ```sh
-cargo build --release
+make install
 mkdir -p /Volumes/External/cache
-target/release/extstore setup --external /Volumes/External/cache --max-local 20G ~/.cache
-target/release/extstore status
+extstore setup --external /Volumes/External/cache --max-local 20G ~/.cache
+extstore status
 ```
 
 Quit programs that are writing to `~/.cache` first. The agent runs the

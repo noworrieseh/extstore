@@ -40,6 +40,7 @@ volume as `$HOME`, so migrating an existing directory is a rename.
 | Other volume mounted at the same path | ignored (volume UUID mismatch); the UUID is remembered in `state/external-uuid` across restarts |
 | Drive returns | journal replayed onto it in order; the local tree is authoritative |
 | Local over `--max-local` | least recently used files that are closed and identical on the drive are removed from local until under 90% of the limit; they stay readable from the drive |
+| Path pinned | always kept local: never evicted, not counted toward `--max-local`, copied in from the drive (see Pins) |
 
 Showing files that exist only externally while the drive is absent was
 rejected: cache users treat ENOENT as a miss but usually crash on EIO.
@@ -135,6 +136,72 @@ reappears from the drive; for a cache both are harmless.
 * Writes never fail because of the limit. Files not yet on the drive stay
   local, so the limit can be exceeded while the drive is unplugged (logged
   once).
+* Pinned files (below) are left out of all of this: they are not counted
+  toward the limit, never evicted, and copied in by the pinner rather than
+  by promotion.
+
+## Pins
+
+`src/pins.rs`, `src/pincmd.rs`.
+
+A pin keeps a file, or a folder and everything that is or will be below
+it, on the internal drive. Three ways to use them, all equivalent:
+
+```sh
+xattr -w org.extstore.pinned 1 ~/.cache/huggingface/hub/models--foo   # pin
+xattr -d org.extstore.pinned ~/.cache/huggingface/hub/models--foo     # unpin
+extstore pin   ~/.cache/huggingface/hub/models--foo [more paths]
+extstore unpin ~/.cache/huggingface/hub/models--foo
+extstore pins  [NAME | PATH] [--paths [-0] | --json | --prune]
+xattr -p org.extstore.pins ~/.cache                                   # list, from inside
+```
+
+* **Storage.** Pins are mount-relative paths in `state/pins`, one per line
+  relative to the mount root. The mount (through the xattr) and the
+  commands edit it the same way: flock `state/pins.lock`, re-read, change,
+  write a new copy and rename it into place. The mount notices edits made
+  by the commands by checking the file's inode, size and mtime before it
+  uses its pins, so `extstore pin` followed by `xattr -p` agrees at once,
+  and the commands work whether or not the mount is running.
+* **Pins follow paths, not files.** Cache tools replace files by renaming a
+  new one over them, which would lose a per-file flag; a path pin stays. A
+  rename through the mount moves pins at or below the old name. Deleting a
+  pinned path keeps the pin (tools often delete and download again);
+  `extstore pins --prune` drops pins whose path exists on neither drive
+  (only with the drive connected, so drive-only folders are not mistaken
+  for missing ones).
+* **Rules** (the same for the xattr and the commands): a folder pin covers
+  everything below it; pinning something already covered does nothing (the
+  command says through which folder); unpinning a path that is only covered
+  fails and names the folder (`ENOATTR` through the xattr); pins below a
+  pinned folder are kept, so unpinning the folder does not drop them; the
+  mount root cannot be pinned (`EPERM`; raise `--max-local` instead).
+* **The attribute.** `org.extstore.pinned` reads `1` on a pinned path and
+  `inherited` below a pinned folder, and is listed on both.
+  `org.extstore.pins` exists only on the mount root, lists every pin, and
+  is read-only. `org.extstore.*` names are answered by the mount and never
+  stored on a backing file; such attributes found on backing files are
+  hidden. A pinned file copied out keeps an inert `org.extstore.pinned`
+  attribute (`cp -p`, Finder); copied into a mount, it pins the copy.
+* **Copy-in.** A pinner thread (running whenever `--external` is given)
+  copies the drive-only files under a pin to the internal copy when the pin
+  is added, when the drive connects, when such a file is opened, and a
+  minute after copying was held back. It walks the drive tree below the
+  pin, skipping entries the journal hides, and uses the same `copy_up` as
+  writes. Before each file it checks the internal volume: it stops if the
+  copy would leave less than `--min-free` (default 1 GB) free, logs a
+  warning once, and tries again later. Writes are never blocked.
+* **Commands find the mount from the path**, by matching it against the
+  mount point recorded in each known state folder (`state/mountpoint`):
+  mounts in the default location and mounts with an agent. Others need
+  `--state`. `state/mount-info` (written at each mount and by `setup`)
+  tells them the internal and external folders, the limit and
+  `--min-free`.
+* **Listing.** `extstore pins` shows per pin its allocated size on the
+  internal drive, the drive-only files still to copy in, and a state:
+  `complete`, `copying in`, `waiting for mount`, `waiting: low disk`,
+  `drive absent`, or `missing`. Totals do not count nested pins twice.
+  `extstore status` prints a one-line summary.
 
 ## Darwin specifics
 
@@ -159,7 +226,8 @@ reappears from the drive; for a cache both are harmless.
 `~/Library/LaunchAgents/local.extstore.NAME.plist`. Its ProgramArguments
 are the canonical path of the running binary followed by a complete mount
 command line (`--name`, any `--local`/`--state`, `--external`, the drive
-UUID if pinned, the limit in bytes, `-o` options, `-f`, mount point), so
+UUID if given, the limit and `--min-free` in bytes, `-o` options, `-f`,
+mount point), so
 the agent never depends on defaults that could change. RunAtLoad starts it
 at login; KeepAlive `{SuccessfulExit: false}` restarts it after a crash but
 not after a clean unmount (fuse_main returns 0), so `umount ~/.cache` stays
@@ -200,6 +268,8 @@ Mount points and the files under them:
 5. **launchd agent** and migration helper for an existing directory:
    `setup`/`status`/`remove`, adoption of files written while unmounted,
    dead-mount recovery. *(done)*
+6. **Pins**: `org.extstore.pinned`, `pin`/`unpin`/`pins`, copy-in with
+   `--min-free`, pinned files outside the limit. *(done)*
 
 ## Known gaps
 
@@ -220,3 +290,12 @@ Mount points and the files under them:
   thousands of files, but an index would scale better.
 * Access counts for promotion and open-through-the-mount times live in
   memory only, so after a restart recency falls back to atime/mtime.
+* Pins compare paths byte for byte: on a case-insensitive volume, a pin on
+  `Foo` does not cover a file opened as `foo`.
+* `extstore pins` counts drive-only files without consulting the journal,
+  so drive copies hidden by a pending delete are counted until it is
+  applied.
+* A pinned file that was in the internal copy before extstore was set up
+  and whose drive copy is missing is not "healed" (queued for write-back)
+  by the evictor, which skips pinned files; it reaches the drive the next
+  time it is written.

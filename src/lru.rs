@@ -26,6 +26,9 @@
 //!
 //! Writes never fail because of the limit: dirty files and anything written
 //! while the drive is unplugged stay local until written back.
+//!
+//! **Pins** (`pins.rs`). Pinned files are never evicted and do not count
+//! toward the limit; they are copied in by the pinner, not by promotion.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
@@ -60,8 +63,11 @@ pub struct Cache {
     promote_cv: Condvar,
     kicked: Mutex<bool>,
     kick_cv: Condvar,
-    /// Allocated bytes of the local tree at the last pass.
+    /// Allocated bytes of the unpinned files in the local tree at the last
+    /// pass (what the limit applies to).
     pub usage: AtomicU64,
+    /// Allocated bytes of pinned files at the last pass.
+    pub pinned_usage: AtomicU64,
     warned_absent: AtomicBool,
 }
 
@@ -79,6 +85,7 @@ impl Cache {
             kicked: Mutex::new(false),
             kick_cv: Condvar::new(),
             usage: AtomicU64::new(0),
+            pinned_usage: AtomicU64::new(0),
             warned_absent: AtomicBool::new(false),
         }
     }
@@ -188,10 +195,14 @@ fn same_version(a: &libc::stat, b: &libc::stat) -> bool {
 }
 
 impl ExtStore {
-    /// Allocated bytes of regular files in the local tree, and the files.
-    fn scan_local(&self) -> (u64, Vec<Candidate>) {
+    /// Allocated bytes of the unpinned regular files in the local tree and
+    /// those files (the eviction candidates), and the bytes of pinned ones.
+    fn scan_local(&self) -> (u64, Vec<Candidate>, u64) {
+        self.sync_pins();
+        let pins = self.pins.snapshot();
         let accessed = self.cache.accessed.lock().unwrap().clone();
         let mut total = 0;
+        let mut pinned = 0;
         let mut out = Vec::new();
         let root = self.local_root().to_path_buf();
         let mut stack = vec![(root, b"".to_vec())];
@@ -211,6 +222,10 @@ impl ExtStore {
                     stack.push((e.path(), rel));
                 } else if md.is_file() {
                     let alloc = md.blocks() * 512;
+                    if crate::pins::covering(&pins, &rel).is_some() {
+                        pinned += alloc;
+                        continue;
+                    }
                     total += alloc;
                     let Ok(path) = CString::new(e.path().as_os_str().as_bytes()) else { continue };
                     let Ok(Some(st)) = lstat(&path) else { continue };
@@ -222,14 +237,15 @@ impl ExtStore {
                 }
             }
         }
-        (total, out)
+        (total, out, pinned)
     }
 
     /// One eviction pass. Returns the local usage afterwards.
     pub fn evict_pass(&self) -> u64 {
         let Some(limit) = self.cache.limit else { return 0 };
-        let (mut total, mut cands) = self.scan_local();
+        let (mut total, mut cands, pinned) = self.scan_local();
         self.cache.usage.store(total, Ordering::Relaxed);
+        self.cache.pinned_usage.store(pinned, Ordering::Relaxed);
         if total <= limit {
             self.cache.warned_absent.store(false, Ordering::Relaxed);
             return total;
@@ -310,9 +326,11 @@ impl ExtStore {
     /// Evictor thread; never returns.
     pub fn run_evictor(&'static self) {
         if let Some(limit) = self.cache.limit {
-            let (total, _) = self.scan_local();
+            let (total, _, pinned) = self.scan_local();
             self.cache.usage.store(total, Ordering::Relaxed);
-            log::info!("local copy uses {} MB of the {} MB limit", total >> 20, limit >> 20);
+            self.cache.pinned_usage.store(pinned, Ordering::Relaxed);
+            let pinned = if pinned > 0 { format!(" (plus {} MB pinned)", pinned >> 20) } else { String::new() };
+            log::info!("local copy uses {} MB of the {} MB limit{pinned}", total >> 20, limit >> 20);
         }
         loop {
             self.cache.wait_kick();
@@ -330,7 +348,7 @@ impl ExtStore {
                 let mut q = self.cache.promote_cv.wait_while(q, |q| q.is_empty()).unwrap();
                 q.pop_front().unwrap()
             };
-            if self.drive_hides(&rel) || matches!(self.local_stat(&rel), Ok(Some(_))) {
+            if self.drive_hides(&rel) || matches!(self.local_stat(&rel), Ok(Some(_))) || self.pins.is_pinned(&rel) {
                 continue;
             }
             match self.copy_up(&rel, false) {

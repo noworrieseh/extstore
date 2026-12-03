@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::external::External;
 use crate::journal::Journal;
 use crate::lru::Cache;
+use crate::pins::Pins;
 
 pub struct ExtStore {
     local_root: PathBuf,
@@ -25,6 +26,8 @@ pub struct ExtStore {
     pub journal: Option<Journal>,
     /// Size limit, eviction and promotion for the local tree.
     pub cache: Cache,
+    /// Paths always kept in the local tree (`pins.rs`).
+    pub pins: Pins,
     /// Counter for unique copy-up temp names.
     pub(crate) tmp_seq: AtomicU64,
     /// Mount-relative paths the kernel may have cached that were served
@@ -68,6 +71,7 @@ impl ExtStore {
         external_uuid: Option<[u8; 16]>,
         state_dir: &Path,
         cache: Cache,
+        pins: Pins,
     ) -> io::Result<Self> {
         let local_root = local_root.canonicalize()?;
         let meta = std::fs::metadata(&local_root)?;
@@ -99,6 +103,7 @@ impl ExtStore {
             external,
             journal,
             cache,
+            pins,
             tmp_seq: AtomicU64::new(0),
             external_seen: Mutex::new(HashSet::new()),
         })

@@ -10,6 +10,8 @@ mod handle;
 mod journal;
 mod lru;
 mod ops;
+mod pincmd;
+mod pins;
 mod union;
 mod writeback;
 
@@ -54,6 +56,16 @@ enum Cmd {
     Remove(RemoveArgs),
     /// Show installed mounts and their state.
     Status(StatusArgs),
+    /// Always keep files or folders on the internal drive (the same as
+    /// `xattr -w org.extstore.pinned 1 PATH`). A pinned folder covers
+    /// everything below it, including files created later. Pinned files are
+    /// never evicted and do not count toward --max-local.
+    Pin(PinArgs),
+    /// Remove pins (the same as `xattr -d org.extstore.pinned PATH`).
+    Unpin(PinArgs),
+    /// List pins: their size on the internal drive and what is still to be
+    /// copied in from the external drive.
+    Pins(PinsArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -87,6 +99,11 @@ pub struct MountArgs {
     /// the internal copy to stay under it. Without it nothing is removed.
     #[arg(long, value_name = "SIZE", value_parser = config::parse_size)]
     pub max_local: Option<u64>,
+
+    /// Keep at least this much free on the internal drive when copying
+    /// pinned files in from the external drive.
+    #[arg(long, value_name = "SIZE", value_parser = config::parse_size, default_value = pins::DEFAULT_MIN_FREE)]
+    pub min_free: u64,
 
     /// Seconds between checks of the limit (it is also checked after
     /// writes).
@@ -149,6 +166,47 @@ pub struct StatusArgs {
     pub name: Option<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct PinArgs {
+    /// Files or folders inside an extstore mount (they need not exist yet).
+    #[arg(required = true)]
+    pub paths: Vec<PathBuf>,
+
+    /// State folder of the mount, if it is not in the default location and
+    /// has no agent.
+    #[arg(long, value_name = "DIR")]
+    pub state: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct PinsArgs {
+    /// A mount's name, mount point, or a folder in it (only pins there are
+    /// listed). Default: every mount.
+    pub target: Option<String>,
+
+    /// State folder of the mount, if it is not in the default location and
+    /// has no agent.
+    #[arg(long, value_name = "DIR")]
+    pub state: Option<PathBuf>,
+
+    /// Print only the pinned paths (absolute), one per line.
+    #[arg(long)]
+    pub paths: bool,
+
+    /// With --paths: separate paths with NUL instead of newlines.
+    #[arg(short = '0', long = "null", requires = "paths")]
+    pub null: bool,
+
+    /// Print the listing as JSON.
+    #[arg(long, conflicts_with = "paths")]
+    pub json: bool,
+
+    /// Remove pins whose path exists on neither drive (the external drive
+    /// must be connected).
+    #[arg(long, conflicts_with_all = ["paths", "json"])]
+    pub prune: bool,
+}
+
 /// Exclude `dir` from Time Machine (sticky, like `tmutil addexclusion`).
 pub fn exclude_from_backups(dir: &Path) {
     let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return };
@@ -170,6 +228,9 @@ fn main() -> ExitCode {
         Some(Cmd::Setup(a)) => commands::setup(a),
         Some(Cmd::Remove(a)) => commands::remove(a),
         Some(Cmd::Status(a)) => commands::status(a),
+        Some(Cmd::Pin(a)) => pincmd::pin(a, true),
+        Some(Cmd::Unpin(a)) => pincmd::pin(a, false),
+        Some(Cmd::Pins(a)) => pincmd::pins(a),
     }
 }
 
@@ -235,6 +296,9 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     if let Err(e) = commands::remember_mountpoint(&p.state, &mountpoint) {
         return fail(format!("writing state: {e}"));
     }
+    if let Err(e) = commands::write_mount_info(&p, &cli) {
+        return fail(format!("writing state: {e}"));
+    }
     log::info!(
         "mount '{name}' at {} (local {}, state {})",
         mountpoint.display(),
@@ -250,7 +314,8 @@ fn run_mount(cli: MountArgs) -> ExitCode {
         std::time::Duration::from_secs(cli.evict_interval.max(1)),
         cli.promote_after,
     );
-    let fs_state = match fs::ExtStore::new(&p.local, cli.external.as_deref(), cli.external_uuid, &p.state, cache) {
+    let pins = pins::Pins::open(&p.state, cli.min_free);
+    let fs_state = match fs::ExtStore::new(&p.local, cli.external.as_deref(), cli.external_uuid, &p.state, cache, pins) {
         Ok(s) => s,
         Err(e) => return fail(format!("local dir {}: {e}", p.local.display())),
     };

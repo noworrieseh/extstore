@@ -21,6 +21,7 @@ use crate::darwin::{self, AttrList};
 use crate::fs::{self, ExtStore};
 use crate::fuse_sys::*;
 use crate::handle::{DirHandle, FileHandle, Handle};
+use crate::pins::{self, PINNED_XATTR, PINS_XATTR};
 use crate::union::lstat;
 
 type R = Result<c_int, c_int>;
@@ -168,6 +169,10 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
             .name("extstore-writeback".into())
             .spawn(|| fs::get().run_writeback())
             .expect("spawning write-back worker");
+        std::thread::Builder::new()
+            .name("extstore-pins".into())
+            .spawn(|| fs::get().run_pinner())
+            .expect("spawning pinner");
         if fs.cache.limit.is_some() {
             std::thread::Builder::new()
                 .name("extstore-evict".into())
@@ -523,6 +528,7 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
             check(darwin::renamex_np(fs.local_path(from)?.as_ptr(), fs.local_path(to)?.as_ptr(), flags))?;
             fs.record_push(from);
             fs.record_push(to);
+            fs.pins_renamed(from, to, true);
             return Ok(0);
         }
         if src_local.is_none() && src_ext.is_none() {
@@ -577,6 +583,7 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
             let racing = direct && j.push_pending_under(from);
             j.renamed(from, to, journaled || vanished || racing);
         }
+        fs.pins_renamed(from, to, false);
         Ok(0)
     })
 }
@@ -699,7 +706,11 @@ unsafe extern "C" fn op_open(path: *const c_char, fi: *mut fuse_file_info) -> c_
                 }
             } else {
                 let fd = check(libc::open(p.as_ptr(), flags))?;
-                fs.cache.opened_drive(r, size);
+                if fs.pins.is_pinned(r) {
+                    fs.pinned_file_opened(r);
+                } else {
+                    fs.cache.opened_drive(r, size);
+                }
                 FileHandle::new(fd, r.to_vec(), true, dirty, None)
             };
             (*fi).fh = Handle::File(h).into_fh();
@@ -792,6 +803,78 @@ unsafe extern "C" fn op_fsync(_path: *const c_char, _datasync: c_int, fi: *mut f
 // As in macFUSE's loopback demo, `com.apple.*` names are stored as
 // `org.apple.*` on the backing file so the backing volume's own handling of
 // those attributes (quarantine, provenance, FinderInfo) does not interfere.
+//
+// `org.extstore.*` names are extstore's own (pins, see pins.rs): answered
+// here and never stored on a backing file.
+
+/// Copy `v` out as an xattr value (size 0 asks for the length).
+unsafe fn xattr_out(v: &[u8], value: *mut c_char, size: usize) -> R {
+    if size == 0 || value.is_null() {
+        return Ok(v.len() as c_int);
+    }
+    if v.len() > size {
+        return Err(libc::ERANGE);
+    }
+    unsafe { ptr::copy_nonoverlapping(v.as_ptr(), value as *mut u8, v.len()) };
+    Ok(v.len() as c_int)
+}
+
+fn own_setxattr(r: &[u8], name: &[u8], flags: c_int, position: u32) -> R {
+    if name != PINNED_XATTR || r == b"/" {
+        return Err(libc::EPERM);
+    }
+    if position != 0 {
+        return Err(libc::EINVAL);
+    }
+    let fs = cfs();
+    fs.lookup(r)?;
+    fs.sync_pins();
+    fs.pin(r, flags & libc::XATTR_CREATE != 0, flags & libc::XATTR_REPLACE != 0)?;
+    Ok(0)
+}
+
+unsafe fn own_getxattr(r: &[u8], name: &[u8], value: *mut c_char, size: usize) -> R {
+    let fs = cfs();
+    fs.lookup(r)?;
+    fs.sync_pins();
+    let v: Vec<u8> = if name == PINNED_XATTR {
+        fs.pinned_value(r).ok_or(libc::ENOATTR)?.to_vec()
+    } else if name == PINS_XATTR && r == b"/" {
+        pins::list_value(&fs.pins.snapshot())
+    } else {
+        return Err(libc::ENOATTR);
+    };
+    unsafe { xattr_out(&v, value, size) }
+}
+
+fn own_removexattr(r: &[u8], name: &[u8]) -> R {
+    let fs = cfs();
+    fs.lookup(r)?;
+    if name == PINS_XATTR && r == b"/" {
+        return Err(libc::EPERM);
+    }
+    if name != PINNED_XATTR {
+        return Err(libc::ENOATTR);
+    }
+    fs.sync_pins();
+    fs.unpin(r)?;
+    Ok(0)
+}
+
+/// extstore's own names that `r` shows in its xattr list.
+fn own_xattr_names(r: &[u8]) -> Vec<u8> {
+    let fs = cfs();
+    fs.sync_pins();
+    let mut v = Vec::new();
+    if r == b"/" {
+        v.extend_from_slice(PINS_XATTR);
+        v.push(0);
+    } else if fs.pinned_value(r).is_some() {
+        v.extend_from_slice(PINNED_XATTR);
+        v.push(0);
+    }
+    v
+}
 
 fn backing_xattr_name(name: &CStr) -> std::borrow::Cow<'_, CStr> {
     let b = name.to_bytes();
@@ -814,6 +897,10 @@ unsafe extern "C" fn op_setxattr(
 ) -> c_int {
     wrap(|| unsafe {
         let r = rel(path)?;
+        let raw = CStr::from_ptr(name).to_bytes();
+        if pins::is_own_xattr(raw) {
+            return own_setxattr(r, raw, flags, position);
+        }
         let (p, local) = cfs().meta_target(r)?;
         let n = backing_xattr_name(CStr::from_ptr(name));
         let flags = (flags | darwin::XATTR_NOFOLLOW) & !darwin::XATTR_NOSECURITY;
@@ -833,6 +920,10 @@ unsafe extern "C" fn op_getxattr(
     position: u32,
 ) -> c_int {
     wrap(|| unsafe {
+        let raw = CStr::from_ptr(name).to_bytes();
+        if pins::is_own_xattr(raw) {
+            return own_getxattr(rel(path)?, raw, value, size);
+        }
         let (found, _) = cfs().lookup(rel(path)?)?;
         let n = backing_xattr_name(CStr::from_ptr(name));
         let r = libc::getxattr(
@@ -851,10 +942,12 @@ unsafe extern "C" fn op_getxattr(
 /// stored `org.apple.X` becomes `com.apple.X`, and the backing volume's own
 /// `com.apple.*` attributes (provenance, quarantine set on the backing file
 /// itself) are hidden. Names therefore round-trip through set/list/get.
+/// Stray `org.extstore.*` attributes on a backing file are hidden too: the
+/// mount answers those names itself.
 fn present_xattr_list(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     for name in raw.split(|&c| c == 0).filter(|n| !n.is_empty()) {
-        if name.starts_with(b"com.apple.") {
+        if name.starts_with(b"com.apple.") || pins::is_own_xattr(name) {
             continue;
         }
         if let Some(rest) = name.strip_prefix(b"org.apple.") {
@@ -870,7 +963,9 @@ fn present_xattr_list(raw: &[u8]) -> Vec<u8> {
 
 unsafe extern "C" fn op_listxattr(path: *const c_char, list: *mut c_char, size: usize) -> c_int {
     wrap(|| unsafe {
-        let (found, _) = cfs().lookup(rel(path)?)?;
+        let r = rel(path)?;
+        let (found, _) = cfs().lookup(r)?;
+        let own = own_xattr_names(r);
         let p = found.path();
         // The list can change between the size query and the read; retry.
         for _ in 0..4 {
@@ -887,7 +982,8 @@ unsafe extern "C" fn op_listxattr(path: *const c_char, list: *mut c_char, size: 
                 return Err(errno());
             }
             raw.truncate(got as usize);
-            let shown = present_xattr_list(&raw);
+            let mut shown = present_xattr_list(&raw);
+            shown.extend_from_slice(&own);
             if size == 0 {
                 return Ok(shown.len() as c_int);
             }
@@ -904,6 +1000,10 @@ unsafe extern "C" fn op_listxattr(path: *const c_char, list: *mut c_char, size: 
 unsafe extern "C" fn op_removexattr(path: *const c_char, name: *const c_char) -> c_int {
     wrap(|| unsafe {
         let r = rel(path)?;
+        let raw = CStr::from_ptr(name).to_bytes();
+        if pins::is_own_xattr(raw) {
+            return own_removexattr(r, raw);
+        }
         let (p, local) = cfs().meta_target(r)?;
         let n = backing_xattr_name(CStr::from_ptr(name));
         check(libc::removexattr(p.as_ptr(), n.as_ptr(), darwin::XATTR_NOFOLLOW))?;
@@ -960,7 +1060,7 @@ mod tests {
 
     #[test]
     fn xattr_names_round_trip() {
-        let raw = b"com.apple.provenance\0org.apple.provenance\0org.apple.metadata:kMDItemWhereFroms\0user.test\0";
+        let raw = b"com.apple.provenance\0org.apple.provenance\0org.apple.metadata:kMDItemWhereFroms\0user.test\0org.extstore.pinned\0";
         assert_eq!(
             present_xattr_list(raw),
             b"com.apple.provenance\0com.apple.metadata:kMDItemWhereFroms\0user.test\0".to_vec()
