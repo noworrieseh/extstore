@@ -112,11 +112,10 @@ impl ExtStore {
         let ftype = st.st_mode & libc::S_IFMT;
 
         // Anything of a different type is in the way.
-        if let Some(est) = &existing {
-            if est.st_mode & libc::S_IFMT != ftype || ftype == libc::S_IFLNK {
+        if let Some(est) = &existing
+            && (est.st_mode & libc::S_IFMT != ftype || ftype == libc::S_IFLNK) {
                 remove_tree(&ep).map_err(|e| self.classify("replace", e))?;
             }
-        }
 
         match ftype {
             libc::S_IFDIR => {

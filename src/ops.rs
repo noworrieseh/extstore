@@ -242,11 +242,11 @@ unsafe extern "C" fn op_setattr(
         // A size change alters contents, so it needs a local copy. Other
         // attributes are applied wherever the entry lives (see
         // union::meta_target). An open local file is changed through its fd.
-        let changes_data = has(FUSE_SET_ATTR_SIZE as u32);
+        let changes_data = has(FUSE_SET_ATTR_SIZE);
         // Path to change, and whether it is the local copy.
         let target = |r: &[u8]| -> Result<(CString, bool), c_int> {
             if changes_data {
-                let truncate_only = to_set == FUSE_SET_ATTR_SIZE as u32 && a.size == 0;
+                let truncate_only = to_set == FUSE_SET_ATTR_SIZE && a.size == 0;
                 Ok((cfs().copy_up(r, truncate_only)?, true))
             } else {
                 cfs().meta_target(r)
@@ -274,31 +274,31 @@ unsafe extern "C" fn op_setattr(
         };
         let pp = || p.as_ref().map(|c| c.as_ptr()).unwrap();
 
-        if has(FUSE_SET_ATTR_MODE as u32) {
+        if has(FUSE_SET_ATTR_MODE) {
             match fd {
                 Some(fd) => check(libc::fchmod(fd, a.mode as _))?,
                 None => check(libc::fchmodat(libc::AT_FDCWD, pp(), a.mode as _, libc::AT_SYMLINK_NOFOLLOW))?,
             };
         }
 
-        if has(FUSE_SET_ATTR_UID as u32) || has(FUSE_SET_ATTR_GID as u32) {
-            let uid = if has(FUSE_SET_ATTR_UID as u32) { a.uid as libc::uid_t } else { u32::MAX };
-            let gid = if has(FUSE_SET_ATTR_GID as u32) { a.gid as libc::gid_t } else { u32::MAX };
+        if has(FUSE_SET_ATTR_UID) || has(FUSE_SET_ATTR_GID) {
+            let uid = if has(FUSE_SET_ATTR_UID) { a.uid as libc::uid_t } else { u32::MAX };
+            let gid = if has(FUSE_SET_ATTR_GID) { a.gid as libc::gid_t } else { u32::MAX };
             match fd {
                 Some(fd) => check(libc::fchown(fd, uid, gid))?,
                 None => check(libc::lchown(pp(), uid, gid))?,
             };
         }
 
-        if has(FUSE_SET_ATTR_SIZE as u32) {
+        if has(FUSE_SET_ATTR_SIZE) {
             match fd {
                 Some(fd) => check(libc::ftruncate(fd, a.size as _))?,
                 None => check(libc::truncate(pp(), a.size as _))?,
             };
         }
 
-        let atime = has(FUSE_SET_ATTR_ATIME as u32) || has(FUSE_SET_ATTR_ATIME_NOW as u32);
-        let mtime = has(FUSE_SET_ATTR_MTIME as u32) || has(FUSE_SET_ATTR_MTIME_NOW as u32);
+        let atime = has(FUSE_SET_ATTR_ATIME) || has(FUSE_SET_ATTR_ATIME_NOW);
+        let mtime = has(FUSE_SET_ATTR_MTIME) || has(FUSE_SET_ATTR_MTIME_NOW);
         if atime || mtime {
             let pick = |set: bool, now: bool, t: &timespec| {
                 if now {
@@ -310,8 +310,8 @@ unsafe extern "C" fn op_setattr(
                 }
             };
             let times = [
-                pick(has(FUSE_SET_ATTR_ATIME as u32), has(FUSE_SET_ATTR_ATIME_NOW as u32), &a.atimespec),
-                pick(has(FUSE_SET_ATTR_MTIME as u32), has(FUSE_SET_ATTR_MTIME_NOW as u32), &a.mtimespec),
+                pick(has(FUSE_SET_ATTR_ATIME), has(FUSE_SET_ATTR_ATIME_NOW), &a.atimespec),
+                pick(has(FUSE_SET_ATTR_MTIME), has(FUSE_SET_ATTR_MTIME_NOW), &a.mtimespec),
             ];
             match fd {
                 Some(fd) => check(libc::futimens(fd, times.as_ptr()))?,
@@ -319,17 +319,17 @@ unsafe extern "C" fn op_setattr(
             };
         }
 
-        if has(FUSE_SET_ATTR_CTIME as u32) {
+        if has(FUSE_SET_ATTR_CTIME) {
             set_time_attr(fd, p.as_ref(), darwin::ATTR_CMN_CHGTIME, &a.ctimespec)?;
         }
-        if has(FUSE_SET_ATTR_BTIME as u32) {
+        if has(FUSE_SET_ATTR_BTIME) {
             set_time_attr(fd, p.as_ref(), darwin::ATTR_CMN_CRTIME, &a.btimespec)?;
         }
-        if has(FUSE_SET_ATTR_BKUPTIME as u32) {
+        if has(FUSE_SET_ATTR_BKUPTIME) {
             set_time_attr(fd, p.as_ref(), darwin::ATTR_CMN_BKUPTIME, &a.bkuptimespec)?;
         }
 
-        if has(FUSE_SET_ATTR_FLAGS as u32) {
+        if has(FUSE_SET_ATTR_FLAGS) {
             match fd {
                 Some(fd) => check(libc::fchflags(fd, a.flags as _))?,
                 None => check(darwin::lchflags(pp(), a.flags as _))?,
@@ -452,19 +452,17 @@ fn finish_remove(r: &[u8], drive: Drive, local: bool) -> R {
         Drive::Done(on_drive) => {
             // A copy of this path may be on its way to the drive right now;
             // queue the delete behind it so it cannot resurrect the file.
-            if let Some(j) = &cfs().journal {
-                if j.push_pending_under(r) {
+            if let Some(j) = &cfs().journal
+                && j.push_pending_under(r) {
                     j.remove(r);
                 }
-            }
             on_drive || local
         }
         Drive::Later { visible } => {
-            if local || visible {
-                if let Some(j) = &cfs().journal {
+            if (local || visible)
+                && let Some(j) = &cfs().journal {
                     j.remove(r);
                 }
-            }
             local || visible
         }
     };
@@ -765,8 +763,8 @@ unsafe extern "C" fn op_flush(_path: *const c_char, fi: *mut fuse_file_info) -> 
 
 unsafe extern "C" fn op_release(_path: *const c_char, fi: *mut fuse_file_info) -> c_int {
     wrap(|| unsafe {
-        if let Some(h) = Handle::take(fi) {
-            if let Handle::File(f) = &*h {
+        if let Some(h) = Handle::take(fi)
+            && let Handle::File(f) = &*h {
                 let fs = cfs();
                 let dirty = f.dirty.load(std::sync::atomic::Ordering::Relaxed) && !f.on_external;
                 if dirty {
@@ -785,7 +783,6 @@ unsafe extern "C" fn op_release(_path: *const c_char, fi: *mut fuse_file_info) -
                     fs.cache.closed_local(key, dirty);
                 }
             }
-        }
         Ok(0)
     })
 }

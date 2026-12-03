@@ -33,13 +33,12 @@ fn child_rel(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 fn collect(path: &Path, rel: Vec<u8>, out: &mut Vec<Vec<u8>>) {
     let is_dir = fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
     out.push(rel.clone());
-    if is_dir {
-        if let Ok(rd) = fs::read_dir(path) {
+    if is_dir
+        && let Ok(rd) = fs::read_dir(path) {
             for e in rd.flatten() {
                 collect(&e.path(), child_rel(&rel, e.file_name().as_bytes()), out);
             }
         }
-    }
 }
 
 fn merge(src_dir: &Path, dst_dir: &Path, prefix: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<()> {

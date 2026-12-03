@@ -179,13 +179,11 @@ impl Inner {
                 self.hide(b);
             }
         }
-        if log {
-            if let Some(f) = &mut self.file {
-                if let Err(e) = f.write_all(&encode_line(&op)) {
+        if log
+            && let Some(f) = &mut self.file
+                && let Err(e) = f.write_all(&encode_line(&op)) {
                     log::warn!("journal write failed: {e}");
                 }
-            }
-        }
         let id = self.next_id;
         self.next_id += 1;
         self.queue.push_back(Entry { id, op, at: Instant::now() });
@@ -360,13 +358,11 @@ impl Journal {
             let e = g.queue.remove(pos).unwrap();
             g.forget(&e);
         }
-        if g.queue.is_empty() {
-            if let Some(f) = &g.file {
-                if let Err(e) = f.set_len(0) {
+        if g.queue.is_empty()
+            && let Some(f) = &g.file
+                && let Err(e) = f.set_len(0) {
                     log::warn!("journal truncate failed: {e}");
                 }
-            }
-        }
         drop(g);
         self.changed.notify_all();
     }

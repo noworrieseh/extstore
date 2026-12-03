@@ -14,6 +14,9 @@ use common::{Fixture, POLL, Rng, WRITEBACK, seed_from_env, try_read, wait_for};
 
 const MB: usize = 1 << 20;
 
+/// Files written so far (name, contents), shared between writer and reader threads.
+type Written = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 fn content(tag: u64, len: usize) -> Vec<u8> {
     Rng::new(tag.wrapping_mul(0x9E37_79B9) + 1).bytes(len)
 }
@@ -185,7 +188,7 @@ fn eviction_while_drive_is_yanked() {
     let Some(mut fx) = Fixture::new("evict-yank") else { return };
     fx.start_with(&["--max-local", "512K", "--evict-interval", "1", "--promote-after", "0"]);
     let seed = seed_from_env("EXTSTORE_EVICT_SEED");
-    let done: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let done: Written = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let (ok, missing, yanks) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let mnt = fx.mnt.clone();
@@ -295,7 +298,7 @@ fn readers_and_writers_under_a_small_limit() {
     let Some(mut fx) = Fixture::new("evict-stress") else { return };
     fx.start_with(&["--max-local", "1M", "--evict-interval", "1", "--promote-after", "2"]);
     let seed = seed_from_env("EXTSTORE_EVICT_SEED");
-    let done: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let done: Written = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicUsize::new(0));
     let mnt = fx.mnt.clone();
