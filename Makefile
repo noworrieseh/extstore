@@ -7,6 +7,7 @@
 #   make install         copy the binary to $(BINDIR) (default ~/.local/bin)
 #   make uninstall       remove it again
 #   make lint            clippy
+#   make coverage        line coverage summary (cargo-llvm-cov)
 #   make clean
 #
 # LaunchAgents run the binary from the path it had when `extstore setup`
@@ -29,7 +30,7 @@ CARGO_PROFILE :=
 endif
 BIN := target/$(if $(filter release,$(PROFILE)),release,debug)/extstore
 
-.PHONY: all build debug test test-unit lint install uninstall clean help
+.PHONY: all build debug test test-unit lint coverage coverage-html install uninstall clean help
 
 all: build
 
@@ -52,6 +53,14 @@ test-%:
 lint:
 	$(CARGO) clippy --all-targets
 
+# Needs `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview`.
+coverage:
+	$(CARGO) llvm-cov --summary-only
+
+coverage-html:
+	$(CARGO) llvm-cov --html
+	@echo "open target/llvm-cov/html/index.html"
+
 install: build
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 755 "$(BIN)" "$(DESTDIR)$(BINDIR)/extstore"
@@ -64,4 +73,4 @@ clean:
 	$(CARGO) clean
 
 help:
-	sed -n '2,11s/^# \{0,1\}//p' $(MAKEFILE_LIST)
+	sed -n '2,12s/^# \{0,1\}//p' $(MAKEFILE_LIST)

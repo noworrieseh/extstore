@@ -181,9 +181,10 @@ impl Inner {
         }
         if log
             && let Some(f) = &mut self.file
-                && let Err(e) = f.write_all(&encode_line(&op)) {
-                    log::warn!("journal write failed: {e}");
-                }
+            && let Err(e) = f.write_all(&encode_line(&op))
+        {
+            log::warn!("journal write failed: {e}");
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.queue.push_back(Entry { id, op, at: Instant::now() });
@@ -360,9 +361,10 @@ impl Journal {
         }
         if g.queue.is_empty()
             && let Some(f) = &g.file
-                && let Err(e) = f.set_len(0) {
-                    log::warn!("journal truncate failed: {e}");
-                }
+            && let Err(e) = f.set_len(0)
+        {
+            log::warn!("journal truncate failed: {e}");
+        }
         drop(g);
         self.changed.notify_all();
     }
@@ -373,7 +375,9 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("extstore-journal-{}-{name}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.join(format!("journal-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&d);
         d
     }

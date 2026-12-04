@@ -27,8 +27,12 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// Longer than the presence poll (1 s) plus the kernel attr/entry cache (1 s).
-pub const POLL: Duration = Duration::from_millis(2500);
+/// Logged by the mount when the drive goes away / becomes usable.
+pub const DRIVE_LOST: &str = "external drive not available";
+pub const DRIVE_FOUND: &str = "external drive connected";
+/// Progress markers the mount logs for tests (target `progress`, debug).
+pub const EVICT_PASS: &str = "eviction pass done";
+pub const PINNER_PASS: &str = "pinner pass done";
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_extstore");
 
@@ -76,7 +80,9 @@ pub fn hdi_attach(mountpoint: &Path, image: &Path) -> bool {
 /// under `root`, mounted or not.
 pub fn images_under(root: &Path) -> Vec<String> {
     let Ok(out) = Command::new("/usr/bin/hdiutil").arg("info").output() else { return Vec::new() };
-    let root = root.to_string_lossy().into_owned();
+    // With the trailing slash, so that `testdata/wb-offline` does not take
+    // `testdata/wb-offline-dirmove`'s images with it.
+    let root = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
     let mut devs = Vec::new();
     let mut ours = false;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -192,6 +198,50 @@ pub fn temp_leftovers(dir: &Path) -> Vec<PathBuf> {
 pub fn read(p: impl AsRef<Path>) -> String {
     let p = p.as_ref();
     fs::read_to_string(p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+// ---------------------------------------------------------------- xattrs
+
+fn cpath(p: &Path) -> CString {
+    CString::new(p.as_os_str().as_bytes()).unwrap()
+}
+
+/// An xattr's value as text, or None if it is not there.
+pub fn getx(p: &Path, name: &str) -> Option<String> {
+    let n = CString::new(name).unwrap();
+    let mut buf = vec![0u8; 64 << 10];
+    let r = unsafe { libc::getxattr(cpath(p).as_ptr(), n.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), 0, libc::XATTR_NOFOLLOW) };
+    if r < 0 {
+        return None;
+    }
+    buf.truncate(r as usize);
+    Some(String::from_utf8(buf).unwrap())
+}
+
+/// setxattr with `options` (e.g. `libc::XATTR_CREATE`).
+pub fn setx_flags(p: &Path, name: &str, v: &str, options: i32) -> std::io::Result<()> {
+    let n = CString::new(name).unwrap();
+    let r = unsafe { libc::setxattr(cpath(p).as_ptr(), n.as_ptr(), v.as_ptr() as *const _, v.len(), 0, options | libc::XATTR_NOFOLLOW) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+pub fn setx(p: &Path, name: &str, v: &str) -> std::io::Result<()> {
+    setx_flags(p, name, v, 0)
+}
+
+pub fn rmx(p: &Path, name: &str) -> std::io::Result<()> {
+    let n = CString::new(name).unwrap();
+    let r = unsafe { libc::removexattr(cpath(p).as_ptr(), n.as_ptr(), libc::XATTR_NOFOLLOW) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Names of the xattrs on `p`.
+pub fn listx(p: &Path) -> Vec<String> {
+    let mut buf = vec![0u8; 64 << 10];
+    let r = unsafe { libc::listxattr(cpath(p).as_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), libc::XATTR_NOFOLLOW) };
+    assert!(r >= 0, "listxattr {}: {}", p.display(), std::io::Error::last_os_error());
+    buf.truncate(r as usize);
+    buf.split(|&b| b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect()
 }
 
 pub fn write(p: impl AsRef<Path>, s: &str) {
@@ -359,9 +409,16 @@ impl Fixture {
     /// ProgramArguments minus the program) and wait for `mountpoint`.
     pub fn start_raw(&mut self, args: &[String], env: &[(&str, &Path)], log: &Path, mountpoint: &Path) {
         assert!(self.daemon.is_none(), "extstore already running");
+        self.log = log.to_path_buf();
         let logf = fs::File::create(log).unwrap();
         let mut cmd = Command::new(BIN);
+        // Progress markers let tests wait for "it ran" instead of sleeping.
+        let filter = match std::env::var("RUST_LOG") {
+            Ok(f) if !f.is_empty() => format!("{f},progress=debug"),
+            _ => "info,progress=debug".to_string(),
+        };
         cmd.args(args)
+            .env("RUST_LOG", filter)
             .stdout(logf.try_clone().unwrap())
             .stderr(logf);
         for (k, v) in env {
@@ -387,6 +444,11 @@ impl Fixture {
 
     /// Like `start`, with extra extstore arguments.
     pub fn start_with(&mut self, extra: &[&str]) {
+        self.start_env(extra, &[]);
+    }
+
+    /// Like `start_with`, with extra environment for the mount.
+    pub fn start_env(&mut self, extra: &[&str], env: &[(&str, &Path)]) {
         let (local, state, ext, mnt, log) = (
             self.local.clone(),
             self.state.clone(),
@@ -401,7 +463,7 @@ impl Fixture {
             "--external", ext.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);
-        self.start_at(&mnt, &args, &[], &log);
+        self.start_at(&mnt, &args, env, &log);
     }
 
     /// Allocated bytes and names of regular files in the local tree.
@@ -497,6 +559,66 @@ impl Fixture {
 
     pub fn log_text(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// How often `needle` appears in the mount's log.
+    pub fn log_count(&self, needle: &str) -> usize {
+        self.log_text().matches(needle).count()
+    }
+
+    /// Wait until `needle` has been logged more than `before` times.
+    pub fn wait_log_after(&self, needle: &str, before: usize) {
+        assert!(
+            wait_for(Duration::from_secs(30), || self.log_count(needle) > before),
+            "{needle:?} was not logged again (seen {before} time(s) before)\n{}",
+            self.log_text()
+        );
+    }
+
+    /// Wait until `needle` has been logged at all.
+    pub fn wait_log(&self, needle: &str) {
+        self.wait_log_after(needle, 0);
+    }
+
+    /// Wait for `n` more eviction passes than have happened so far.
+    pub fn eviction_passes(&self, n: usize) {
+        let base = self.log_count(EVICT_PASS);
+        self.wait_log_after(EVICT_PASS, base + n - 1);
+    }
+
+    /// Eject the drive and wait until the mount has noticed.
+    pub fn unplug(&self) {
+        let n = self.log_count(DRIVE_LOST);
+        assert!(self.detach(), "unplug");
+        self.wait_log_after(DRIVE_LOST, n);
+    }
+
+    /// Yank the drive (forced detach) and wait until the mount has noticed.
+    pub fn yank(&self) {
+        let n = self.log_count(DRIVE_LOST);
+        assert!(self.force_detach(), "yank");
+        self.wait_log_after(DRIVE_LOST, n);
+    }
+
+    /// Wait until the mount's latest word on the drive is that it is
+    /// connected (after a test toggled it on its own).
+    pub fn wait_drive_up(&self) {
+        let up = || {
+            let t = self.log_text();
+            match (t.rfind(DRIVE_FOUND), t.rfind(DRIVE_LOST)) {
+                (Some(f), Some(l)) => f > l,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+        assert!(wait_for(Duration::from_secs(30), up), "drive never came back\n{}", self.log_text());
+    }
+
+    /// Plug the drive back in and wait until the mount uses it.
+    pub fn plug(&self) {
+        let n = self.log_count(DRIVE_FOUND);
+        assert!(self.attach(&self.image), "replug");
+        self.wait_log_after(DRIVE_FOUND, n);
     }
 
     /// True once every journaled change has been written to the drive.

@@ -6,9 +6,8 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::thread::sleep;
 
-use common::{Fixture, POLL, WRITEBACK, listing, read, wait_for, write};
+use common::{Fixture, WRITEBACK, listing, read, wait_for, write};
 
 /// Seed both trees with a known layout.
 fn seed(fx: &Fixture) {
@@ -108,8 +107,7 @@ fn unplug_and_replug() {
     let (m, local) = (fx.mnt.clone(), fx.local.clone());
     assert_eq!(read(m.join("ext-only.txt")), "ext-only\n");
 
-    assert!(fx.detach(), "clean eject while nothing is open");
-    sleep(POLL);
+    fx.unplug();
     assert_eq!(listing(&m), listing(&local), "only local entries visible while unplugged");
     let err = fs::read(m.join("ext-only.txt")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "external-only file is a cache miss (ENOENT)");
@@ -122,8 +120,7 @@ fn unplug_and_replug() {
     assert!(local.join("newdir/sub/f.txt").is_file(), "mkdir -p while unplugged");
     assert!(fx.daemon_alive(), "daemon survives unplug");
 
-    assert!(fx.attach(&fx.image.clone()), "re-attach");
-    sleep(POLL);
+    fx.plug();
     assert_eq!(read(m.join("ext-only.txt")), "ext-only\n", "external entries return");
     assert_eq!(read(m.join("offline.txt")), "offline\n", "offline write still present");
     assert_eq!(
@@ -151,6 +148,7 @@ fn forced_eject_with_open_file() {
 
     let held = fs::File::open(m.join("models/m1/blob.bin")).unwrap();
     assert!(!fx.try_detach_once(), "normal eject refused while a file on the drive is open");
+    let lost = fx.log_count(common::DRIVE_LOST);
     assert!(fx.force_detach(), "forced eject");
 
     use std::os::unix::fs::FileExt;
@@ -160,7 +158,7 @@ fn forced_eject_with_open_file() {
 
     assert!(fx.daemon_alive(), "mount survives forced eject");
     assert_eq!(read(m.join("both.txt")), "local-version\n");
-    sleep(POLL);
+    fx.wait_log_after(common::DRIVE_LOST, lost);
     assert!(!m.join("models/m1/blob.bin").exists(), "external file gone after forced eject");
     assert!(fx.stop());
 }
@@ -182,17 +180,16 @@ fn other_volume_at_drive_path_is_ignored() {
     );
 
     // Swap in another volume at the same mount point.
-    assert!(fx.detach());
+    fx.unplug();
     assert!(fx.attach(&impostor));
     fs::create_dir_all(fx.ext()).unwrap();
     write(fx.ext().join("impostor.txt"), "impostor\n");
-    sleep(POLL);
+    fx.wait_log("is not the expected");
     assert!(!m.join("impostor.txt").exists(), "impostor content not visible");
     assert!(fx.log_text().contains("is not the expected"), "mismatch logged");
 
-    assert!(fx.detach());
-    assert!(fx.attach(&fx.image.clone()));
-    sleep(POLL);
+    fx.unplug();
+    fx.plug();
     assert!(m.join("models/m1/blob.bin").is_file(), "real drive accepted again");
     assert!(fx.stop());
 
@@ -201,7 +198,7 @@ fn other_volume_at_drive_path_is_ignored() {
     assert!(fx.attach(&impostor));
     fx.log = fx.root.join("extstore-restart.log");
     fx.start();
-    sleep(POLL);
+    fx.wait_log("is not the expected");
     assert!(!m.join("impostor.txt").exists(), "impostor ignored right after restart");
     assert!(fx.log_text().contains("is not the expected"));
     assert!(fx.stop());

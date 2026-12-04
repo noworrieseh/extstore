@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::Duration;
 
-use common::{Fixture, POLL, Rng, WRITEBACK, seed_from_env, try_read, wait_for};
+use common::{Fixture, Rng, WRITEBACK, seed_from_env, try_read, wait_for};
 
 const MB: usize = 1 << 20;
 
@@ -87,13 +87,12 @@ fn least_recently_used_goes_first() {
 fn files_not_yet_on_the_drive_are_never_evicted() {
     let Some(mut fx) = Fixture::new("evict-dirty") else { return };
     fx.start_with(&["--max-local", "2M", "--evict-interval", "1"]);
-    assert!(fx.detach(), "unplug");
-    sleep(POLL);
+    fx.unplug();
     let files: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("f{i}"), content(20 + i, MB))).collect();
     for (n, d) in &files {
         fs::write(fx.mnt.join(n), d).unwrap();
     }
-    sleep(Duration::from_secs(3)); // several eviction passes
+    fx.eviction_passes(3);
     assert_eq!(local_names(&fx).len(), 4, "nothing evicted while the drive is away");
     assert!(fx.log_text().contains("nothing can be evicted until the drive is connected"));
     for (n, d) in &files {
@@ -157,8 +156,7 @@ fn drive_files_read_repeatedly_are_promoted() {
     );
     assert!(!fx.local.join("cold.bin").exists(), "a file read once is not promoted");
 
-    assert!(fx.detach(), "unplug");
-    sleep(POLL);
+    fx.unplug();
     assert!(fs::read(fx.mnt.join("hot.bin")).unwrap() == d, "promoted file readable without the drive");
     assert!(fs::read(fx.mnt.join("cold.bin")).is_err());
     assert!(fx.stop());
@@ -172,7 +170,8 @@ fn no_promotion_without_a_limit() {
     for _ in 0..4 {
         assert_eq!(fs::read(fx.mnt.join("x")).unwrap(), b"x");
     }
-    sleep(Duration::from_secs(2));
+    // Promotion is decided when a file is opened; all four opens were seen.
+    fx.wait_log_after("opened from the drive: /x", 3);
     assert!(!fx.local.join("x").exists());
     assert!(fx.stop());
 }
@@ -279,7 +278,7 @@ fn eviction_while_drive_is_yanked() {
     );
     assert!(evicted > 0, "eviction happened during the run");
     assert!(fx.daemon_alive(), "daemon survives");
-    sleep(POLL);
+    fx.wait_drive_up();
     for (n, d) in &files {
         on_drive(&fx, n, d);
     }
@@ -360,5 +359,37 @@ fn readers_and_writers_under_a_small_limit() {
     for (n, d) in &files {
         assert!(fs::read(fx.mnt.join(n)).unwrap() == *d, "{n} after the run");
     }
+    assert!(fx.stop());
+}
+
+#[test]
+fn files_missing_from_the_drive_are_written_back_before_eviction() {
+    let Some(mut fx) = Fixture::new("evict-heal") else { return };
+    let args = ["--max-local", "64K", "--evict-interval", "1", "--promote-after", "0"];
+    fx.start_with(&args);
+    let kept = content(50, 128 << 10);
+    fs::write(fx.mnt.join("kept"), &kept).unwrap();
+    on_drive(&fx, "kept", &kept);
+    assert!(fx.stop());
+
+    // While unmounted: a file in the internal copy the drive never got (as
+    // after losing the journal's tail in a crash), and a drive copy that
+    // went stale.
+    let orphan = content(51, 128 << 10);
+    fs::write(fx.local.join("orphan"), &orphan).unwrap();
+    fs::write(fx.ext().join("kept"), b"stale").unwrap();
+    fs::write(fx.local.join("kept"), &kept).unwrap();
+
+    fx.start_with(&args);
+    on_drive(&fx, "orphan", &orphan);
+    on_drive(&fx, "kept", &kept);
+    assert!(fx.log_text().contains("the drive was missing"), "{}", fx.log_text());
+    assert!(
+        wait_for(WRITEBACK, || fx.local_usage().0 <= 64 << 10),
+        "evicted once written back: {:?}",
+        fx.local_usage()
+    );
+    assert!(fs::read(fx.mnt.join("orphan")).unwrap() == orphan);
+    assert!(fs::read(fx.mnt.join("kept")).unwrap() == kept);
     assert!(fx.stop());
 }

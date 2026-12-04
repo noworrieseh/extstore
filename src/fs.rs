@@ -28,6 +28,8 @@ pub struct ExtStore {
     pub cache: Cache,
     /// Paths always kept in the local tree (`pins.rs`).
     pub pins: Pins,
+    /// extstore's own state folder.
+    pub(crate) state_dir: PathBuf,
     /// Counter for unique copy-up temp names.
     pub(crate) tmp_seq: AtomicU64,
     /// Mount-relative paths the kernel may have cached that were served
@@ -104,6 +106,7 @@ impl ExtStore {
             journal,
             cache,
             pins,
+            state_dir: state_dir.to_path_buf(),
             tmp_seq: AtomicU64::new(0),
             external_seen: Mutex::new(HashSet::new()),
         })

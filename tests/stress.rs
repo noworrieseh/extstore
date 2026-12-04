@@ -293,7 +293,7 @@ fn concurrent_workers_while_drive_is_yanked() {
     assert!(ok > 0, "some shared reads happened while the drive was connected");
     assert!(missing > 0, "some shared reads happened while the drive was gone");
     assert!(fx.daemon_alive(), "daemon survives repeated yanks");
-    thread::sleep(common::POLL);
+    fx.wait_drive_up();
     verify_through_mount(&fx.mnt, &models);
     assert_eq!(fs::read(fx.mnt.join("shared/s0")).unwrap(), shared_content(0), "drive usable again afterwards");
     // Everything the workers did, including what happened while the drive

@@ -154,9 +154,10 @@ impl External {
         let present = matches!(p, Probe::Present(_));
         let was = self.present.swap(present, Ordering::AcqRel);
         if was && !present
-            && let Some(f) = self.on_lost.get() {
-                f();
-            }
+            && let Some(f) = self.on_lost.get()
+        {
+            f();
+        }
 
         let mut last = self.last.lock().unwrap();
         if last.as_ref() != Some(&p) {

@@ -145,6 +145,7 @@ impl Cache {
 
     /// A drive-only file was opened for reading.
     pub fn opened_drive(&self, rel: &[u8], size: u64) {
+        log::debug!(target: "progress", "opened from the drive: {}", String::from_utf8_lossy(rel));
         let Some(limit) = self.limit else { return };
         if self.promote_after == 0 || size > limit / 10 {
             return;
@@ -337,6 +338,7 @@ impl ExtStore {
             // Let bursts of activity settle into one pass.
             std::thread::sleep(Duration::from_millis(500));
             self.evict_pass();
+            log::debug!(target: "progress", "eviction pass done");
         }
     }
 
@@ -405,7 +407,9 @@ mod tests {
     #[test]
     fn open_table() {
         let c = Cache::new(Some(1), Duration::from_secs(30), 2);
-        let p = std::env::temp_dir().join(format!("extstore-lru-{}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("lru-{}", std::process::id()));
         std::fs::write(&p, b"x").unwrap();
         let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
         let (fd1, k1) = c.open_local(b"/f", &cp, libc::O_RDONLY, None).unwrap();

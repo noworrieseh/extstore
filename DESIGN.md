@@ -35,6 +35,8 @@ volume as `$HOME`, so migrating an existing directory is a rename.
 | mkdir, symlink, link, chmod/utimes/xattrs of a local entry | done locally; copied to the drive |
 | chmod, chown, utimes, chflags, xattrs on an external-only entry | applied in place on the drive (no copy-up) |
 | Delete / rename, drive present | applied to both trees, drive first |
+| Swap (`renamex_np` `RENAME_SWAP`) | swapped atomically on the local copies (drive-only files copied up first), both names written back; refused (`ENOTSUP`) if either is a directory on the drive |
+| Hard link | the local copy gets a second name (drive-only files are copied up first); on the drive each name is a separate copy |
 | Delete / rename, drive absent | done locally; journaled for the drive, whose stale copies stay hidden until it has been applied (a delete there is recursive; a rename moves drive-only content along) |
 | Eject while a file on the drive is open | normal eject refused (volume busy); forced eject makes reads on that handle fail with EIO, the mount stays up |
 | Other volume mounted at the same path | ignored (volume UUID mismatch); the UUID is remembered in `state/external-uuid` across restarts |
@@ -100,7 +102,12 @@ after a 300 ms debounce:
   out;
 * if the drive disappears, the entry stays queued; other failures are
   retried with back-off and dropped after 5 attempts so one bad entry
-  cannot block the queue.
+  cannot block the queue (eviction queues the file again if the drive's
+  copy is missing or differs);
+* the temp file being copied is recorded in `state/writeback.tmp` until it
+  is renamed into place or removed; if the drive vanishes mid-copy (or
+  extstore is killed), the leftover is removed from the drive before the
+  next entry is applied.
 
 The log is appended without fsync and emptied when the queue drains.
 Losing its tail in a crash means a file may not be copied out (it is still
@@ -216,9 +223,15 @@ xattr -p org.extstore.pins ~/.cache                                   # list, fr
   with `--external-uuid`, or learned on first sight and kept in
   `state/external-uuid` (delete it to switch drives). Presence is polled
   once a second; DiskArbitration callbacks can replace that later.
+* libfuse's `auto_cache` is on: opening a file drops the kernel's cached
+  data if the file changed behind the kernel's back. libfuse gives every
+  name its own node, so the names of a hard-linked file are cached
+  separately; a write through one name shows through the other once its
+  cached attributes expire (1 s).
 * Backend: macFUSE's kernel extension by default; `-o backend=fskit` once
   the FSKit backend is solid enough. Both work through libfuse3, so the
-  code does not change.
+  code does not change (`tests/optin.rs` runs a smoke test on it when
+  asked).
 
 ## Setup and the LaunchAgent
 
@@ -282,10 +295,13 @@ Mount points and the files under them:
   before the volume goes away, which would close the window in which
   operations race a vanishing drive and could delay an eject until an
   in-flight copy finishes.
-* A forced eject in the middle of a copy can leave a hidden
-  `.extstore-copyup.*` temp file on the drive (never shown, but it takes
-  space); nothing cleans these up yet.
-* Hard links become separate files on the drive.
+* Hard links become separate files on the drive, and a write through one
+  name is written back under that name only: the drive's copies of the
+  other names stay stale until eviction notices they differ and writes
+  them back (it does so before evicting them, so nothing reads old data,
+  but without `--max-local` nothing does).
+* A copy-up cut off by a crash can leave a hidden `.extstore-copyup.*`
+  temp file in the internal copy (never shown).
 * Each eviction pass walks the whole local tree; fine for tens of
   thousands of files, but an index would scale better.
 * Access counts for promotion and open-through-the-mount times live in

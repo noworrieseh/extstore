@@ -321,9 +321,10 @@ impl ExtStore {
         let lp = self.local_path(rel)?;
         add_from(&lp, true, &mut out)?;
         if !self.drive_hides(rel)
-            && let Some(ep) = self.external_path(rel) {
-                add_from(&ep, false, &mut out)?;
-            }
+            && let Some(ep) = self.external_path(rel)
+        {
+            add_from(&ep, false, &mut out)?;
+        }
         if !found_dir {
             return Err(libc::ENOENT);
         }

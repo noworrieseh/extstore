@@ -89,7 +89,9 @@ mod tests {
 
     #[test]
     fn plist_round_trip() {
-        let p = std::env::temp_dir().join(format!("extstore-agent-{}.plist", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("agent-{}.plist", std::process::id()));
         let args: Vec<String> = ["/x/extstore", "--name", "cache", "--external", "/Volumes/A b/c&d", "-f", "/Users/u/.cache"]
             .iter()
             .map(|s| s.to_string())

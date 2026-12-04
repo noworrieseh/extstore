@@ -46,8 +46,12 @@ pub const VALUE_PINNED: &[u8] = b"1";
 pub const VALUE_INHERITED: &[u8] = b"inherited";
 /// Default for `--min-free`.
 pub const DEFAULT_MIN_FREE: &str = "1G";
-/// How long to wait before trying again after copy-in was held back.
-const RETRY: Duration = Duration::from_secs(60);
+/// How long to wait before trying again after copy-in was held back
+/// (`EXTSTORE_PIN_RETRY_SECS` overrides it, for tests).
+fn retry_after() -> Duration {
+    let secs = std::env::var("EXTSTORE_PIN_RETRY_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    Duration::from_secs(secs)
+}
 
 /// xattr names that extstore answers itself. They are never stored on
 /// backing files, and stray copies on backing files are not shown.
@@ -637,10 +641,15 @@ impl ExtStore {
             }
             if low || done.failed > 0 {
                 if done.failed > 0 {
-                    log::warn!("{} pinned file(s) could not be copied in; retrying in {}s", done.failed, RETRY.as_secs());
+                    log::warn!(
+                        "{} pinned file(s) could not be copied in; retrying in {}s",
+                        done.failed,
+                        retry_after().as_secs()
+                    );
                 }
-                retry_at = Some(Instant::now() + RETRY);
+                retry_at = Some(Instant::now() + retry_after());
             }
+            log::debug!(target: "progress", "pinner pass done");
         }
     }
 }
@@ -721,7 +730,7 @@ mod tests {
 
     #[test]
     fn edits_go_through_the_file() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit-pins-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/pins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (r, s) = edit(&dir, |s| add(s, b"/a")).unwrap();

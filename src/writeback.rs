@@ -8,7 +8,12 @@
 //!   away and retried (a later release will have queued another push anyway).
 //! * If the drive disappears mid-way, the entry stays queued and is retried
 //!   when the drive is back. Other failures are retried a few times, then
-//!   logged and dropped so one bad entry cannot block the queue.
+//!   logged and dropped so one bad entry cannot block the queue (eviction
+//!   later queues a file again if the drive's copy is missing or differs).
+//! * The temp file being copied is recorded in `state/writeback.tmp` until it
+//!   is renamed into place or removed. If the drive vanishes mid-copy (or
+//!   extstore is killed), the leftover temp file is removed from the drive
+//!   before the next entry is applied.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
@@ -64,7 +69,58 @@ fn remove_tree(p: &CStr) -> Result<(), c_int> {
     }
 }
 
+/// Pause between copying the first file to the drive and renaming it into
+/// place (`EXTSTORE_TEST_WRITEBACK_PAUSE_MS`; it ends early if the drive
+/// goes away), so tests can pull the drive out while a temp file is on it.
+/// Zero normally.
+fn test_pause() -> Duration {
+    static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let ms = std::env::var("EXTSTORE_TEST_WRITEBACK_PAUSE_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if ms == 0 || PAUSED.swap(true, Ordering::Relaxed) {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(ms)
+}
+
+/// Remove `p` (a temp file on the drive). True if it is gone.
+fn unlink_gone(p: &CStr) -> bool {
+    (unsafe { libc::unlink(p.as_ptr()) } == 0) || errno() == libc::ENOENT
+}
+
 impl ExtStore {
+    fn inflight_file(&self) -> std::path::PathBuf {
+        self.state_dir.join("writeback.tmp")
+    }
+
+    /// Note the drive temp file a copy is about to write.
+    fn begin_temp(&self, tmp_rel: &[u8]) {
+        if let Err(e) = std::fs::write(self.inflight_file(), tmp_rel) {
+            log::debug!("recording the write-back temp file: {e}");
+        }
+    }
+
+    /// The temp file is no longer on the drive (renamed or removed).
+    fn end_temp(&self) {
+        let _ = std::fs::remove_file(self.inflight_file());
+    }
+
+    /// Remove temp file `p` from the drive. True if it is gone from the
+    /// drive itself: "not found" only counts while the drive is there (an
+    /// unplugged drive leaves an empty folder at its mount point).
+    fn remove_temp(&self, p: &CStr) -> bool {
+        unlink_gone(p) && self.external.as_ref().is_some_and(|e| e.refresh())
+    }
+
+    /// Remove a temp file left on the drive by a copy that was cut off.
+    fn clean_stale_temp(&self) {
+        let Ok(rel) = std::fs::read(self.inflight_file()) else { return };
+        let Some(p) = self.external_path(&rel) else { return };
+        if self.remove_temp(&p) {
+            log::info!("removed {} left on the drive by an interrupted copy", String::from_utf8_lossy(&rel));
+            self.end_temp();
+        }
+    }
+
     fn drive_path(&self, rel: &[u8]) -> Result<CString, Fail> {
         self.external_path(rel).ok_or(Fail::DriveGone)
     }
@@ -113,9 +169,10 @@ impl ExtStore {
 
         // Anything of a different type is in the way.
         if let Some(est) = &existing
-            && (est.st_mode & libc::S_IFMT != ftype || ftype == libc::S_IFLNK) {
-                remove_tree(&ep).map_err(|e| self.classify("replace", e))?;
-            }
+            && (est.st_mode & libc::S_IFMT != ftype || ftype == libc::S_IFLNK)
+        {
+            remove_tree(&ep).map_err(|e| self.classify("replace", e))?;
+        }
 
         match ftype {
             libc::S_IFDIR => {
@@ -151,25 +208,40 @@ impl ExtStore {
                 tmp_rel.extend_from_slice(format!("{}.{seq}", std::process::id()).as_bytes());
                 let tmp = self.drive_path(&tmp_rel)?;
 
+                self.begin_temp(&tmp_rel);
                 let rc = unsafe {
                     libc::copyfile(lp.as_ptr(), tmp.as_ptr(), std::ptr::null_mut(), darwin::COPYFILE_ALL | libc::COPYFILE_NOFOLLOW)
                 };
+                // Removes the temp file; forgets it only once it is gone.
+                let discard = || {
+                    if self.remove_temp(&tmp) {
+                        self.end_temp();
+                    }
+                };
                 if rc != 0 {
                     let e = errno();
-                    unsafe { libc::unlink(tmp.as_ptr()) };
+                    discard();
                     return Err(self.classify("copy", e));
+                }
+                let pause = test_pause();
+                if !pause.is_zero() {
+                    let t0 = std::time::Instant::now();
+                    while t0.elapsed() < pause && self.external.as_ref().is_some_and(|e| e.is_present()) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
                 // Torn copy? Then try again later.
                 let after = self.local_stat(rel).ok().flatten();
                 if after.as_ref().map(|(_, a)| fingerprint(a)) != Some(fingerprint(&st)) {
-                    unsafe { libc::unlink(tmp.as_ptr()) };
+                    discard();
                     return Err(Fail::Retry("changed while copying".into()));
                 }
                 if unsafe { darwin::renamex_np(tmp.as_ptr(), ep.as_ptr(), 0) } != 0 {
                     let e = errno();
-                    unsafe { libc::unlink(tmp.as_ptr()) };
+                    discard();
                     return Err(self.classify("rename into place", e));
                 }
+                self.end_temp();
                 // Deleted or renamed locally while we were copying? Then the
                 // copy we just put in place is stale: take it back out.
                 if self.local_stat(rel).ok().flatten().is_none() {
@@ -218,6 +290,8 @@ impl ExtStore {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
+            self.clean_stale_temp();
+            log::debug!(target: "progress", "applying {op:?}");
             match self.apply(&op) {
                 Ok(()) => {
                     log::debug!("wrote back {op:?}");
@@ -230,6 +304,7 @@ impl ExtStore {
                     }
                 }
                 Err(Fail::DriveGone) => {
+                    log::debug!(target: "progress", "drive gone while applying {op:?}");
                     log::debug!("drive gone while applying {op:?}; will retry when it is back");
                     std::thread::sleep(Duration::from_millis(500));
                 }

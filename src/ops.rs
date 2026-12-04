@@ -158,6 +158,10 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
         // it instead of leaving .fuse_hidden* files in the backing tree.
         (*cfg).nullpath_ok = 1;
         (*cfg).hard_remove = 1;
+        // Drop the kernel's cached data for a file on open if it changed
+        // behind the kernel's back: through another name of a hard-linked
+        // file (libfuse gives each name its own node), or by a copy-up.
+        (*cfg).auto_cache = 1;
     }
     let fs = cfs();
     log::info!("mounted; local tree {}", fs.local_root().display());
@@ -453,16 +457,18 @@ fn finish_remove(r: &[u8], drive: Drive, local: bool) -> R {
             // A copy of this path may be on its way to the drive right now;
             // queue the delete behind it so it cannot resurrect the file.
             if let Some(j) = &cfs().journal
-                && j.push_pending_under(r) {
-                    j.remove(r);
-                }
+                && j.push_pending_under(r)
+            {
+                j.remove(r);
+            }
             on_drive || local
         }
         Drive::Later { visible } => {
             if (local || visible)
-                && let Some(j) = &cfs().journal {
-                    j.remove(r);
-                }
+                && let Some(j) = &cfs().journal
+            {
+                j.remove(r);
+            }
             local || visible
         }
     };
@@ -519,9 +525,23 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
         let dst_ext = fs.external_stat(to);
 
         if flags & darwin::RENAME_SWAP != 0 {
-            // Swapping across two trees cannot be made atomic.
-            if src_ext.is_some() || dst_ext.is_some() {
+            let exists = |l: &Option<(CString, libc::stat)>, e: &Option<(CString, libc::stat)>| l.is_some() || e.is_some();
+            if !exists(&src_local, &src_ext) || !exists(&dst_local, &dst_ext) {
+                return Err(libc::ENOENT);
+            }
+            // The swap happens on the local copies, atomically, and both
+            // names are then written back. A directory on the drive cannot
+            // take part: its drive-only contents would have to move too.
+            let is_dir = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            if src_ext.as_ref().is_some_and(|(_, st)| is_dir(st)) || dst_ext.as_ref().is_some_and(|(_, st)| is_dir(st)) {
                 return Err(libc::ENOTSUP);
+            }
+            // Files only on the drive are copied up first.
+            if src_local.is_none() {
+                fs.copy_up(from, false)?;
+            }
+            if dst_local.is_none() {
+                fs.copy_up(to, false)?;
             }
             check(darwin::renamex_np(fs.local_path(from)?.as_ptr(), fs.local_path(to)?.as_ptr(), flags))?;
             fs.record_push(from);
@@ -764,25 +784,26 @@ unsafe extern "C" fn op_flush(_path: *const c_char, fi: *mut fuse_file_info) -> 
 unsafe extern "C" fn op_release(_path: *const c_char, fi: *mut fuse_file_info) -> c_int {
     wrap(|| unsafe {
         if let Some(h) = Handle::take(fi)
-            && let Handle::File(f) = &*h {
-                let fs = cfs();
-                let dirty = f.dirty.load(std::sync::atomic::Ordering::Relaxed) && !f.on_external;
-                if dirty {
-                    // Queue the file under its current name (it may have been
-                    // renamed while open); if it is gone, nothing to copy.
-                    let rel = match f.current_path() {
-                        Some(p) => fs.rel_of_local(&p),
-                        None => Some(f.rel.clone()),
-                    };
-                    if let Some(r) = rel {
-                        fs.record_push(&r);
-                    }
-                }
-                // Only now (with any push queued) may it be evicted.
-                if let Some(key) = f.key {
-                    fs.cache.closed_local(key, dirty);
+            && let Handle::File(f) = &*h
+        {
+            let fs = cfs();
+            let dirty = f.dirty.load(std::sync::atomic::Ordering::Relaxed) && !f.on_external;
+            if dirty {
+                // Queue the file under its current name (it may have been
+                // renamed while open); if it is gone, nothing to copy.
+                let rel = match f.current_path() {
+                    Some(p) => fs.rel_of_local(&p),
+                    None => Some(f.rel.clone()),
+                };
+                if let Some(r) = rel {
+                    fs.record_push(&r);
                 }
             }
+            // Only now (with any push queued) may it be evicted.
+            if let Some(key) = f.key {
+                fs.cache.closed_local(key, dirty);
+            }
+        }
         Ok(0)
     })
 }

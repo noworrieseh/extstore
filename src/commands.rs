@@ -307,9 +307,10 @@ pub fn remove(a: RemoveArgs) -> ExitCode {
     };
     let mp = PathBuf::from(args.last().cloned().unwrap_or_default());
     if !a.no_load
-        && let Err(e) = agent::unload(&a.name) {
-            eprintln!("extstore: launchctl bootout: {e} (continuing)");
-        }
+        && let Err(e) = agent::unload(&a.name)
+    {
+        eprintln!("extstore: launchctl bootout: {e} (continuing)");
+    }
     match mount_state(&mp) {
         MountState::Live(from) if from.starts_with("extstore") => {
             let c = CString::new(mp.as_os_str().as_bytes()).unwrap();
