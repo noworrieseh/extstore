@@ -35,9 +35,11 @@ pub enum FromChild {
     /// Sent periodically.
     Stats {
         journal_pending: u64,
-        /// Allocated bytes of the internal copy at the last eviction pass;
-        /// `None` without `--max-local` (nothing measures it then).
+        /// Allocated bytes and number of the files in the internal copy,
+        /// from the running total (`usage.rs`); `None` until first counted.
         local_bytes: Option<u64>,
+        #[serde(default)]
+        local_files: Option<u64>,
     },
     /// Reply: done.
     Ok,
@@ -100,8 +102,13 @@ mod tests {
         assert_eq!(encode(&FromChild::Busy), "{\"msg\":\"busy\"}\n");
         assert_eq!(encode(&FromChild::Drive { present: true }), "{\"msg\":\"drive\",\"present\":true}\n");
         assert_eq!(
-            encode(&FromChild::Stats { journal_pending: 3, local_bytes: None }),
-            "{\"msg\":\"stats\",\"journal_pending\":3,\"local_bytes\":null}\n"
+            encode(&FromChild::Stats { journal_pending: 3, local_bytes: None, local_files: None }),
+            "{\"msg\":\"stats\",\"journal_pending\":3,\"local_bytes\":null,\"local_files\":null}\n"
+        );
+        // From a child without the files count (an older binary).
+        assert_eq!(
+            decode::<FromChild>("{\"msg\":\"stats\",\"journal_pending\":0,\"local_bytes\":5}").unwrap(),
+            FromChild::Stats { journal_pending: 0, local_bytes: Some(5), local_files: None }
         );
     }
 
@@ -114,7 +121,7 @@ mod tests {
             },
             FromChild::Ready { mountpoint: "/x".into(), external_uuid: None },
             FromChild::Drive { present: false },
-            FromChild::Stats { journal_pending: 0, local_bytes: Some(1 << 30) },
+            FromChild::Stats { journal_pending: 0, local_bytes: Some(1 << 30), local_files: Some(12) },
             FromChild::Ok,
             FromChild::Busy,
             FromChild::Drained,

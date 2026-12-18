@@ -149,12 +149,11 @@ pub fn drive_changed(present: bool) {
 
 fn send_stats() {
     let fs = fs::get();
-    let cache = &fs.cache;
+    let usage = fs.usage.get();
     send(&FromChild::Stats {
         journal_pending: fs.journal.as_ref().map_or(0, |j| j.len() as u64),
-        local_bytes: cache
-            .limit()
-            .map(|_| cache.usage.load(Ordering::Relaxed) + cache.pinned_usage.load(Ordering::Relaxed)),
+        local_bytes: usage.map(|u| u.0),
+        local_files: usage.map(|u| u.1),
     });
 }
 

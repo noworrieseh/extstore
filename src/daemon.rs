@@ -110,7 +110,9 @@ struct Kid {
     crashes: VecDeque<Instant>,
     backoff: Duration,
     drive: Option<bool>,
-    stats: Option<(u64, Option<u64>)>,
+    /// From the child's last `stats`: journal entries pending, local bytes
+    /// and files.
+    stats: Option<(u64, Option<u64>, Option<u64>)>,
     waiters: Vec<(u64, Wait)>,
     /// No longer in the config: dropped once its process has exited.
     gone: bool,
@@ -803,8 +805,8 @@ impl Supervisor {
                     k.drive = Some(present);
                 }
             }
-            Ok(FromChild::Stats { journal_pending, local_bytes }) => {
-                self.kids[i].stats = Some((journal_pending, local_bytes));
+            Ok(FromChild::Stats { journal_pending, local_bytes, local_files }) => {
+                self.kids[i].stats = Some((journal_pending, local_bytes, local_files));
             }
             Ok(FromChild::Ok) => log::debug!("'{name}': ok"),
             Ok(FromChild::Busy) => {
@@ -1346,6 +1348,7 @@ fn status_of(k: &Kid) -> MountStatus {
         drive: k.drive,
         journal_pending: k.stats.map(|s| s.0),
         local_bytes: k.stats.and_then(|s| s.1),
+        local_files: k.stats.and_then(|s| s.2),
     }
 }
 

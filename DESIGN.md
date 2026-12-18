@@ -147,6 +147,33 @@ reappears from the drive; for a cache both are harmless.
   toward the limit, never evicted, and copied in by the pinner rather than
   by promotion.
 
+## Local usage
+
+Each mount keeps a running total of its internal copy's size
+(`src/usage.rs`), so `extstore status` reports it without walking the
+tree. (It used to walk it: about a minute for a 730,000-file cache.)
+
+* **Counted:** regular files, by allocated blocks, each inode once
+  however many hard links it has. Copy-in temp files, folders and
+  symlinks are not counted.
+* **Changed by the mount only**, where the local tree changes: a new
+  file, a file copied in, the release of a written file (its blocks now
+  minus its blocks at first open, or before an `O_TRUNC` open), a
+  truncate by path, the last link of a file going (an open file's
+  release then adds nothing), and eviction. A file that is open shows its
+  growth once it is closed.
+* **Saved** in `state/usage` (`bytes=`, `files=`, `clean=`) every 5 s
+  when it has changed, and with `clean=1` on unmount. A mount that starts
+  with a clean file loads it and marks it unclean at once.
+* **Recounted** by a background walk when the file is missing or
+  unclean, after files were adopted from the bare mount point, and once a
+  day to correct drift (a difference is logged). Changes made while a
+  walk runs may be missed until the next one.
+* **Reported** in the child's `stats` (`local_bytes`, `local_files`), and
+  by `status`: the supervisor's live numbers, else `state/usage`; unknown
+  until first counted (`null` in `--json`).
+* Eviction still scans the tree on each pass to choose what to evict.
+
 ## Pins
 
 `src/pins.rs`, `src/pincmd.rs`.
@@ -382,6 +409,8 @@ Mount points and the files under them:
     restart. *(done)*
 14. **Test hardening**: CI runs the unit tests only, `make test` requires
     the mount tests; copy-in, metadata and back-off tests.
+15. **Local usage**: a running total of the internal copy's size, saved
+    in `state/usage`, so `status` never walks the tree. *(done)*
 
 ## Known gaps
 

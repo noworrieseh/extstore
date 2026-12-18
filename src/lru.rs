@@ -49,6 +49,17 @@ const MTIME_SLACK_SECS: i64 = 2;
 /// (device, inode) of a local backing file.
 pub type FileKey = (u64, u64);
 
+/// A local file open through the mount.
+struct OpenFile {
+    /// Open handles.
+    n: u32,
+    /// Allocated bytes when first opened: what the usage total counts for
+    /// it until the last handle is released (`usage.rs`).
+    base: i64,
+    /// Its last link was removed while open: it has left the total.
+    gone: bool,
+}
+
 pub struct Cache {
     /// Whether there is a limit at all (fixed at start: it decides which
     /// threads run), and its value, which can change (`set_limits`).
@@ -57,7 +68,7 @@ pub struct Cache {
     interval_ms: AtomicU64,
     promote_after: std::sync::atomic::AtomicU32,
     /// Local files currently open through the mount, by inode.
-    open: Mutex<HashMap<FileKey, u32>>,
+    open: Mutex<HashMap<FileKey, OpenFile>>,
     /// Last open through the mount, by path.
     accessed: Mutex<HashMap<Vec<u8>, SystemTime>>,
     /// Opens of drive-only files, for promotion.
@@ -124,6 +135,9 @@ impl Cache {
         mode: Option<libc::c_uint>,
     ) -> Result<(libc::c_int, FileKey), libc::c_int> {
         let mut open = self.open.lock().unwrap();
+        // O_TRUNC empties the file as it opens: what it held before is what
+        // the usage total counts for it.
+        let before = if flags & libc::O_TRUNC != 0 { lstat(path).ok().flatten() } else { None };
         let fd = unsafe {
             match mode {
                 Some(m) => libc::open(path.as_ptr(), flags, m),
@@ -140,18 +154,31 @@ impl Cache {
             return Err(e);
         }
         let key = Cache::key(&st);
-        *open.entry(key).or_default() += 1;
+        let base = match before {
+            Some(b) if Cache::key(&b) == key => b.st_blocks * 512,
+            _ => st.st_blocks * 512,
+        };
+        open.entry(key).or_insert(OpenFile { n: 0, base, gone: false }).n += 1;
         drop(open);
         self.accessed.lock().unwrap().insert(rel.to_vec(), SystemTime::now());
         Ok((fd, key))
     }
 
-    /// A local file opened through the mount was closed.
-    pub fn closed_local(&self, key: FileKey, wrote: bool) {
+    /// A local file opened through the mount was closed; `now` is its
+    /// allocated bytes at that point. Returns the change to the usage total:
+    /// at the last close, what the file grew or shrank by since it was first
+    /// opened (nothing if it was removed meanwhile).
+    pub fn closed_local(&self, key: FileKey, wrote: bool, now: Option<i64>) -> i64 {
         let mut open = self.open.lock().unwrap();
-        if let Some(n) = open.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
+        let mut delta = 0;
+        if let Some(f) = open.get_mut(&key) {
+            f.n -= 1;
+            if f.n == 0 {
+                if !f.gone
+                    && let Some(now) = now
+                {
+                    delta = now - f.base;
+                }
                 open.remove(&key);
             }
         }
@@ -159,6 +186,26 @@ impl Cache {
         if wrote {
             self.kick();
         }
+        delta
+    }
+
+    /// A local file (as `st` was just before) lost its last link. Returns the
+    /// allocated bytes the usage total counted for it: for an open file the
+    /// bytes at its first open (its release then adds nothing).
+    pub fn forget(&self, st: &libc::stat) -> i64 {
+        let mut open = self.open.lock().unwrap();
+        match open.get_mut(&Cache::key(st)) {
+            Some(f) => {
+                f.gone = true;
+                f.base
+            }
+            None => st.st_blocks * 512,
+        }
+    }
+
+    /// Whether the local file with this key is open through the mount.
+    pub fn is_open(&self, key: FileKey) -> bool {
+        self.open.lock().unwrap().contains_key(&key)
     }
 
     /// A drive-only file was opened for reading.
@@ -319,6 +366,9 @@ impl ExtStore {
                 continue;
             }
             drop(open);
+            if now.st_nlink <= 1 {
+                self.usage.add(-(now.st_blocks * 512), -1);
+            }
             self.cache.accessed.lock().unwrap().remove(&c.rel);
             total = total.saturating_sub(c.alloc);
             freed += c.alloc;
@@ -434,9 +484,10 @@ mod tests {
         let (fd1, k1) = c.open_local(b"/f", &cp, libc::O_RDONLY, None).unwrap();
         let (fd2, k2) = c.open_local(b"/f", &cp, libc::O_RDONLY, None).unwrap();
         assert_eq!(k1, k2);
-        c.closed_local(k1, false);
+        assert_eq!(c.closed_local(k1, false, Some(1 << 20)), 0, "not the last close");
         assert!(c.open.lock().unwrap().contains_key(&k1), "still open once");
-        c.closed_local(k2, false);
+        let base = c.open.lock().unwrap()[&k1].base;
+        assert_eq!(c.closed_local(k2, false, Some(base + 8192)), 8192, "grew since first opened");
         assert!(!c.open.lock().unwrap().contains_key(&k1));
         unsafe {
             libc::close(fd1);

@@ -34,7 +34,8 @@ fn ready_drive_and_stats() {
     sup.expect_drive(true);
     let stats = sup.expect("stats");
     assert!(stats["journal_pending"].is_u64(), "{stats}");
-    assert!(stats["local_bytes"].is_u64(), "with --max-local the size is reported: {stats}");
+    let stats = sized_stats(&mut sup);
+    assert!(stats["local_files"].is_u64(), "{stats}");
 
     // Presence changes are reported as they happen.
     write(fx.mnt.join("a.txt"), "a\n");
@@ -46,13 +47,27 @@ fn ready_drive_and_stats() {
     assert!(fx.stop(), "mount exits after an outside umount");
 }
 
+/// The next `stats` that carries the local size (the first ones may come
+/// before the mount has counted it).
+fn sized_stats(sup: &mut common::Supervisor) -> serde_json::Value {
+    for _ in 0..50 {
+        let s = sup.expect("stats");
+        if s["local_bytes"].is_u64() {
+            return s;
+        }
+    }
+    panic!("no stats with local_bytes");
+}
+
 #[test]
-fn stats_without_limit_has_no_size() {
+fn stats_report_the_size_without_a_limit_too() {
     let Some(mut fx) = Fixture::new("sup-nolimit") else { return };
+    fs::write(fx.local.join("before"), vec![1u8; 100_000]).unwrap();
     let mut sup = fx.start_supervised(&[], &fast_stats());
     sup.expect("ready");
-    let stats = sup.expect("stats");
-    assert!(stats["local_bytes"].is_null(), "{stats}");
+    let stats = sized_stats(&mut sup);
+    assert_eq!(stats["local_files"], 1, "{stats}");
+    assert!(stats["local_bytes"].as_u64().unwrap() >= 100_000, "{stats}");
 }
 
 #[test]

@@ -16,6 +16,7 @@ use crate::external::External;
 use crate::journal::Journal;
 use crate::lru::Cache;
 use crate::pins::Pins;
+use crate::usage::Usage;
 
 pub struct ExtStore {
     local_root: PathBuf,
@@ -28,6 +29,8 @@ pub struct ExtStore {
     pub cache: Cache,
     /// Paths always kept in the local tree (`pins.rs`).
     pub pins: Pins,
+    /// Running total of the local tree's size (`usage.rs`).
+    pub usage: Usage,
     /// extstore's own state folder.
     pub(crate) state_dir: PathBuf,
     /// Counter for unique copy-up temp names.
@@ -104,12 +107,34 @@ impl ExtStore {
             journal,
             cache,
             pins,
+            usage: Usage::open(state_dir),
             state_dir: state_dir.to_path_buf(),
             tmp_seq: AtomicU64::new(0),
             external_seen: Mutex::new(HashSet::new()),
             writeback_hold: Mutex::new(None),
             writing_back: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// A local file, as `st` was just before, lost a name. If that was its
+    /// last link, it leaves the usage total.
+    pub fn local_unlinked(&self, st: &libc::stat) {
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink <= 1 {
+            self.usage.add(-self.cache.forget(st), -1);
+        }
+    }
+
+    /// The local file at `p`, as `before` was, may have changed size by
+    /// path (not through an open handle, whose release counts it).
+    pub fn local_resized(&self, before: &libc::stat, p: &std::ffi::CStr) {
+        if before.st_mode & libc::S_IFMT != libc::S_IFREG || self.cache.is_open(Cache::key(before)) {
+            return;
+        }
+        if let Ok(Some(after)) = crate::union::lstat(p)
+            && Cache::key(&after) == Cache::key(before)
+        {
+            self.usage.add((after.st_blocks - before.st_blocks) * 512, 0);
+        }
     }
 
     /// Queue a copy of local `rel` to the drive.

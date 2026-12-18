@@ -22,6 +22,7 @@ mod protocol;
 mod restore;
 mod supervised;
 mod union;
+mod usage;
 mod writeback;
 
 use std::ffi::CString;
@@ -438,10 +439,15 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     };
     if non_empty {
         match commands::adopt_into_local(&mountpoint, &p.local, fs_state.journal.as_ref()) {
-            Ok(n) => log::info!(
-                "moved {n} entries written to {} while it was not mounted into the internal copy",
-                mountpoint.display()
-            ),
+            Ok(n) => {
+                log::info!(
+                    "moved {n} entries written to {} while it was not mounted into the internal copy",
+                    mountpoint.display()
+                );
+                if n > 0 {
+                    fs_state.usage.invalidate();
+                }
+            }
             Err(e) => return fail(format!("moving stray files out of {}: {e}", mountpoint.display())),
         }
     }

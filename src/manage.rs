@@ -6,7 +6,6 @@
 //! they only change the config (and `status` reads files).
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -605,24 +604,6 @@ pub fn remove(a: RemoveArgs) -> ExitCode {
 
 // ------------------------------------------------------------------ status
 
-fn allocated(dir: &Path) -> (u64, u64) {
-    let (mut bytes, mut files) = (0, 0);
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            if md.is_dir() {
-                stack.push(e.path());
-            } else if md.is_file() {
-                bytes += md.blocks() * 512;
-                files += 1;
-            }
-        }
-    }
-    (bytes, files)
-}
-
 #[derive(serde::Serialize)]
 struct StatusOut {
     name: String,
@@ -632,8 +613,13 @@ struct StatusOut {
     external: Option<String>,
     drive_connected: Option<bool>,
     internal: String,
-    internal_bytes: u64,
-    internal_files: u64,
+    /// From the mount's running total (`usage.rs`): live through the
+    /// supervisor, else as last saved; `None` until first counted.
+    internal_bytes: Option<u64>,
+    internal_files: Option<u64>,
+    /// The saved numbers are from a run that did not unmount cleanly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    internal_unclean: bool,
     max_local: Option<u64>,
     pending: u64,
     log: String,
@@ -683,7 +669,17 @@ pub fn status(a: StatusArgs) -> ExitCode {
         .iter()
         .map(|m| {
             let (local, state) = (m.local_dir(&home), m.state_dir(&home));
-            let (bytes, files) = allocated(&local);
+            let sup = live.as_ref().and_then(|l| l.iter().find(|s| s.name == m.name).cloned());
+            // The size is never counted here: walking a large cache took
+            // minutes. Live numbers first, then the saved ones.
+            let saved = crate::usage::read(&state);
+            let (bytes, files, unclean) = match sup.as_ref().map(|s| (s.local_bytes, s.local_files)) {
+                Some((Some(b), f)) => (Some(b), f.or(saved.map(|s| s.files)), false),
+                _ => match saved {
+                    Some(s) => (Some(s.bytes), Some(s.files), !s.clean),
+                    None => (None, None, false),
+                },
+            };
             StatusOut {
                 name: m.name.clone(),
                 mountpoint: m.mountpoint.to_string_lossy().into_owned(),
@@ -694,10 +690,11 @@ pub fn status(a: StatusArgs) -> ExitCode {
                 internal: local.to_string_lossy().into_owned(),
                 internal_bytes: bytes,
                 internal_files: files,
+                internal_unclean: unclean,
                 max_local: m.max_local,
                 pending: journal_pending(&state) as u64,
                 log: state.join("extstore.log").to_string_lossy().into_owned(),
-                supervisor: live.as_ref().and_then(|l| l.iter().find(|s| s.name == m.name).cloned()),
+                supervisor: sup,
             }
         })
         .collect();
@@ -758,12 +755,18 @@ pub fn status(a: StatusArgs) -> ExitCode {
             println!("  external        {e}  ({c})");
         }
         let limit = o.max_local.map(|l| format!(" of {} MB limit", l >> 20)).unwrap_or_default();
-        println!(
-            "  internal copy   {}  ({} files, {} MB{limit})",
-            o.internal,
-            o.internal_files,
-            o.internal_bytes >> 20
-        );
+        let size = match (o.internal_bytes, o.internal_files) {
+            (Some(b), Some(f)) => format!("{f} files, {} MB{limit}", b >> 20),
+            (Some(b), None) => format!("{} MB{limit}", b >> 20),
+            _ if o.mounted => "still being counted".into(),
+            _ => "not counted yet: counted when it is next mounted".into(),
+        };
+        let unclean = if o.internal_unclean && !o.mounted {
+            "; saved before an unclean exit, recounted when it is next mounted"
+        } else {
+            ""
+        };
+        println!("  internal copy   {}  ({size}{unclean})", o.internal);
         println!("  pending         {} change(s) not yet on the drive", o.pending);
         let (local, state) = (m.local_dir(&home), m.state_dir(&home));
         if let Some(s) = crate::pincmd::summary(&state, &local, m.external.as_deref()) {

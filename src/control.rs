@@ -111,6 +111,8 @@ pub struct MountStatus {
     pub drive: Option<bool>,
     pub journal_pending: Option<u64>,
     pub local_bytes: Option<u64>,
+    #[serde(default)]
+    pub local_files: Option<u64>,
 }
 
 /// Send `req` to the running supervisor and wait for the reply.
@@ -164,6 +166,7 @@ mod tests {
                 drive: Some(true),
                 journal_pending: Some(0),
                 local_bytes: None,
+                local_files: Some(1),
             }],
             config_error: Some("bad".into()),
         };

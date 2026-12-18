@@ -259,6 +259,8 @@ impl ExtStore {
                     if e != libc::EEXIST {
                         return Err(e);
                     }
+                } else if let Ok(Some(st)) = lstat(&lp) {
+                    self.usage.added(&st);
                 }
                 log::debug!("copied up {}", String::from_utf8_lossy(rel));
             }

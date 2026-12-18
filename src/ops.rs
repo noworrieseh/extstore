@@ -21,6 +21,7 @@ use crate::darwin::{self, AttrList};
 use crate::fs::{self, ExtStore};
 use crate::fuse_sys::*;
 use crate::handle::{DirHandle, FileHandle, Handle};
+use crate::lru::Cache;
 use crate::pins::{self, PINNED_XATTR, PINS_XATTR};
 use crate::union::lstat;
 
@@ -153,6 +154,13 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
     }
     let fs = cfs();
     log::info!("mounted; local tree {}", fs.local_root().display());
+    std::thread::Builder::new()
+        .name("extstore-usage".into())
+        .spawn(|| {
+            let fs = fs::get();
+            fs.usage.run(fs.local_root())
+        })
+        .expect("spawning usage counter");
     if let Some(ext) = &fs.external {
         ext.set_on_lost(Box::new(invalidate_external_entries));
         // Threads must start here, after fuse_main has daemonised.
@@ -182,6 +190,7 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
 
 unsafe extern "C" fn op_destroy(_private: *mut c_void) {
     FUSE_HANDLE.store(ptr::null_mut(), Ordering::Release);
+    cfs().usage.save(true);
     log::info!("unmounted");
 }
 
@@ -281,8 +290,19 @@ unsafe extern "C" fn op_setattr(
 
         if has(FUSE_SET_ATTR_SIZE) {
             match fd {
-                Some(fd) => check(libc::ftruncate(fd, a.size as _))?,
-                None => check(libc::truncate(pp(), a.size as _))?,
+                Some(fd) => {
+                    check(libc::ftruncate(fd, a.size as _))?;
+                }
+                None => {
+                    // A local file changed by path (`push`: it is local)
+                    // changes the usage total now; one changed through an
+                    // open handle is counted at its release.
+                    let before = if push.is_some() { lstat(p.as_ref().unwrap())? } else { None };
+                    check(libc::truncate(pp(), a.size as _))?;
+                    if let Some(b) = before {
+                        cfs().local_resized(&b, p.as_ref().unwrap());
+                    }
+                }
             };
         }
 
@@ -373,6 +393,9 @@ unsafe extern "C" fn op_mknod(path: *const c_char, mode: libc::mode_t, rdev: lib
             check(libc::mkfifo(p.as_ptr(), mode))?;
         } else {
             check(libc::mknod(p.as_ptr(), mode, rdev))?;
+            if mode & libc::S_IFMT == libc::S_IFREG {
+                cfs().usage.add(0, 1);
+            }
         }
         Ok(0)
     })
@@ -465,7 +488,12 @@ unsafe extern "C" fn op_unlink(path: *const c_char) -> c_int {
         let r = rel(path)?;
         // Drive first, so a failure there leaves the local copy intact.
         let drive = on_drive(r, |ep| libc::unlink(ep.as_ptr()))?;
-        let local = check_exists(libc::unlink(cfs().local_path(r)?.as_ptr()))?;
+        let lp = cfs().local_path(r)?;
+        let before = lstat(&lp)?;
+        let local = check_exists(libc::unlink(lp.as_ptr()))?;
+        if local && let Some(st) = before {
+            cfs().local_unlinked(&st);
+        }
         finish_remove(r, drive, local)
     })
 }
@@ -482,12 +510,19 @@ unsafe extern "C" fn op_rmdir(path: *const c_char) -> c_int {
     })
 }
 
-/// Remove whatever is at `p` (file, link or empty directory).
-fn remove_any(p: &CStr) -> Result<(), c_int> {
+/// Remove whatever is at `p` (file, link or empty directory); `local`: it
+/// is in the local tree, so a file removed leaves the usage total.
+fn remove_any(p: &CStr, local: bool) -> Result<(), c_int> {
     match lstat(p)? {
         None => Ok(()),
         Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => check(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ()),
-        Some(_) => check(unsafe { libc::unlink(p.as_ptr()) }).map(|_| ()),
+        Some(st) => {
+            check(unsafe { libc::unlink(p.as_ptr()) })?;
+            if local {
+                cfs().local_unlinked(&st);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -557,7 +592,7 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
             } else if let Some((ep_to, _)) = &dst_ext {
                 // The source is local-only: drop the drive's destination so
                 // it does not resurface once the local copy is evicted.
-                remove_any(ep_to)?;
+                remove_any(ep_to, false)?;
             }
         } else if journaled && src_local.is_none() {
             // Drive-only source we cannot rename on the drive right now:
@@ -567,13 +602,21 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
             src_local = fs.local_stat(from)?;
         }
 
-        if let Some((lp_from, _)) = &src_local {
+        if let Some((lp_from, src)) = &src_local {
             fs.ensure_local_parent(to)?;
-            check(darwin::renamex_np(lp_from.as_ptr(), fs.local_path(to)?.as_ptr(), 0))?;
+            let lp_to = fs.local_path(to)?;
+            let replaced = lstat(&lp_to)?;
+            check(darwin::renamex_np(lp_from.as_ptr(), lp_to.as_ptr(), 0))?;
+            // A local file renamed over loses that name.
+            if let Some(old) = replaced
+                && Cache::key(&old) != Cache::key(src)
+            {
+                fs.local_unlinked(&old);
+            }
         } else if let Some((lp_to, _)) = &dst_local {
             // The source is drive-only: a local destination would shadow
             // the renamed entry.
-            remove_any(lp_to)?;
+            remove_any(lp_to, true)?;
         }
 
         if let Some(j) = &fs.journal {
@@ -678,7 +721,11 @@ unsafe extern "C" fn op_create(path: *const c_char, mode: libc::mode_t, fi: *mut
     wrap(|| unsafe {
         let r = rel(path)?;
         let p = new_local(path)?;
+        let existed = lstat(&p)?.is_some();
         let (fd, key) = cfs().cache.open_local(r, &p, (*fi).flags, Some(mode as c_uint))?;
+        if !existed {
+            cfs().usage.add(0, 1);
+        }
         (*fi).fh = Handle::File(FileHandle::new(fd, r.to_vec(), false, true, Some(key))).into_fh();
         Ok(0)
     })
@@ -786,9 +833,12 @@ unsafe extern "C" fn op_release(_path: *const c_char, fi: *mut fuse_file_info) -
                     fs.record_push(&r);
                 }
             }
-            // Only now (with any push queued) may it be evicted.
+            // Only now (with any push queued) may it be evicted. What it grew
+            // or shrank by while open goes into the usage total.
             if let Some(key) = f.key {
-                fs.cache.closed_local(key, dirty);
+                let mut st: libc::stat = std::mem::zeroed();
+                let now = (libc::fstat(f.fd, &mut st) == 0).then_some(st.st_blocks * 512);
+                fs.usage.add(fs.cache.closed_local(key, dirty, now), 0);
             }
         }
         Ok(0)
