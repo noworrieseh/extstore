@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Command-line value parsing and default locations.
 
 use std::path::{Component, Path, PathBuf};

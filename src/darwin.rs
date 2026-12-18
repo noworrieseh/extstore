@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Small Darwin APIs that the `libc` crate does not expose (or exposes
 //! inconsistently): setattrlist(2) for birth/backup/change times, and the
 //! xattr option bits used by the passthrough.

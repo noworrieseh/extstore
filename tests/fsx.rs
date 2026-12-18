@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! fsx-style data integrity tests: random writes, reads, truncates, mmap
 //! reads, fsyncs and reopens through the mount, checked against an
 //! in-memory model of the file after every step.

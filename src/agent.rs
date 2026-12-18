@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The LaunchAgent that runs the supervisor at login:
 //! `~/Library/LaunchAgents/local.extstore.plist`, running `extstore daemon`.
 //!

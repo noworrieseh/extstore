@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Special files, `statfs`, volume boundaries and a full internal drive.
 
 mod common;

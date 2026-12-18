@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Tests that need something from the machine beyond macFUSE, so they only
 //! run when asked:
 //!

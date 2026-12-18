@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 /*
  * Header fed to bindgen. Must match the FUSE_USE_VERSION used in
  * csrc/shim.c so the generated `fuse_operations` layout is the one the

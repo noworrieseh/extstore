@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Log files the supervisor writes, rotated by size.
 //!
 //! Each file has a single writer (the supervisor), so rotation is a plain

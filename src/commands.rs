@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Helpers shared by mount, add and remove: paths, mount state, adoption.
 
 use std::ffi::{CStr, CString};

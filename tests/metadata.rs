@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! File metadata through the mount: modification and creation times, mode
 //! and owner, set on local copies and on drive-only entries, kept when a
 //! file is copied in and when it is written back; and truncating a

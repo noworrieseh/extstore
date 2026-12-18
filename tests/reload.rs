@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Reloading the config: edits to `config.toml` (noticed on their own),
 //! SIGHUP and `extstore reload`. Only mounts whose entry changed are
 //! started, stopped or restarted; a bad config is not applied.

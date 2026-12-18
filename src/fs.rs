@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Process-wide filesystem state and mapping from mount-relative paths
 //! (as libfuse hands them to us, always starting with '/') to backing
 //! paths. The union rules live in `union.rs`.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The supervisor's DiskArbitration watcher: volume changes reach the
 //! mounts at once (they poll their drive only every 10 s once supervised),
 //! and an eject waits for a copy to the drive that is in progress.

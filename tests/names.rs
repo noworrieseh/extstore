@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! File names that differ only in Unicode normalization or in case, and
 //! names at the 255-byte limit, through the mount and through write-back.
 

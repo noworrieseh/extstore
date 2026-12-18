@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The running total of the local copy's size (`usage.rs`): after every
 //! kind of change it must match a real count of the local tree, survive a
 //! clean restart without a recount, and be recounted after a crash or when

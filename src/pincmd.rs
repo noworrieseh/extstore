@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `extstore pin`, `unpin` and `pins`.
 //!
 //! The commands edit a mount's `state/pins` directly (see `pins.rs`), so

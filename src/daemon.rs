@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `extstore daemon`: the supervisor. Runs every enabled mount in
 //! `config.toml` as a child process (`extstore mount -f`), restarts children
 //! that crash, answers the CLI on `control.sock` (`control.rs`), and stops

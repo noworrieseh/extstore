@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The local copy's size, kept as a running total so nothing has to walk
 //! the tree to report it (`extstore status` did, which took about a minute
 //! for 730,000 files).

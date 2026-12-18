@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Messages between the supervisor (`extstore daemon`) and a mount it runs
 //! as a child (`extstore mount -f`).
 //!

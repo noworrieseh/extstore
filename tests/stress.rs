@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Concurrency stress through the mount.
 //!
 //! Replay with `EXTSTORE_STRESS_SEED=<n>`; scale with `EXTSTORE_STRESS_OPS`

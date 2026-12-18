@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Behaviour with a fake external drive (a disk image under testdata/)
 //! being connected, disconnected, force-ejected and swapped.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Moving a mount's data back into its mount point (`extstore remove`).
 //!
 //! After the mount is stopped and its journal drained:

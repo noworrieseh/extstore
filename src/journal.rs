@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Write-back journal.
 //!
 //! An ordered queue of changes still to be applied to the external drive,

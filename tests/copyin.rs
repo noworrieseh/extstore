@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Copying in from the drive and writing back over it, for entries other
 //! than plain files: symlinks and folders that only exist on the drive,
 //! renames into folders the drive does not have yet, and local entries

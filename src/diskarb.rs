@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! DiskArbitration for the supervisor: volume changes and eject approval.
 //!
 //! A thread of its own runs a `CFRunLoop` with a `DASession` and hands what

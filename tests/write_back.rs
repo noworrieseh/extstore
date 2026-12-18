@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Write-back: changes made through the mount reach the drive, now if it is
 //! connected or when it comes back, and deletions/renames made while it was
 //! away are applied to it (and hide its stale copies in the meantime).

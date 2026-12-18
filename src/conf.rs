@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The supervisor's configuration: `~/Library/Application Support/extstore/config.toml`.
 //!
 //! ```toml

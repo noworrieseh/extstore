@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Extended attributes through the mount: `com.apple.*` names stored as
 //! `org.apple.*` on backing files, write-back to the drive, in-place changes
 //! on drive-only files, and what listings hide.

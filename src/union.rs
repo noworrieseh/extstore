@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Union of the local (internal drive) and external trees.
 //!
 //! * Lookups: local first, then external if the drive is present. An entry

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The supervisor's control socket: `~/Library/Application Support/extstore/control.sock`.
 //!
 //! The CLI connects, sends one request (a JSON object on one line, tagged by

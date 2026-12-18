@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Andrew Selkirk
+# SPDX-License-Identifier: MIT
+
 # extstore — build, test and install.
 #
 #   make                 release build (target/release/extstore)

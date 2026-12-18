@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `extstore daemon`, the supervisor: config, starting each mount as a
 //! child, the restart policy, logs and rotation, SIGTERM, and what happens
 //! when the supervisor itself is killed.

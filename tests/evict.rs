@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `--max-local`: eviction of least recently used files that are safely on
 //! the drive, and promotion of drive files that keep being read.
 

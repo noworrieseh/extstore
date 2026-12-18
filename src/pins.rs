@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Pins: files and folders that are always kept on the internal drive.
 //!
 //! A pin is a mount-relative path: a file, or a folder and everything that

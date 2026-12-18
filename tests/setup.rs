@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `extstore add` and `setup` without a running supervisor (`setup` with
 //! `--no-load`, so launchctl is never called), adopting files written while
 //! unmounted, and restarting after a crash.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! `extstore add | remove | start | stop | restart | status`: the config
 //! file plus, when the supervisor is running, its control socket.
 //!

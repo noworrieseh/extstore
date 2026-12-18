@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Internal-drive size limit: eviction and promotion.
 //!
 //! **Eviction.** When the local tree uses more than `--max-local` (allocated

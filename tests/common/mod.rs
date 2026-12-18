@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Test harness for mount-level tests.
 //!
 //! Each test gets its own directory `testdata/<name>/` inside the project:

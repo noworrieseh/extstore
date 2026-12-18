@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Write-back worker: applies journal entries to the external drive while
 //! it is present.
 //!

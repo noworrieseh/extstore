@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The child side of the supervisor protocol: `extstore mount` started with
 //! `EXTSTORE_SUPERVISOR_FD`, driven by the test through a socketpair (no
 //! real supervisor), and the exit codes a supervisor relies on.

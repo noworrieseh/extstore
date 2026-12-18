@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Moving files into the local tree: the contents of an existing directory
 //! when `extstore setup` takes it over, and files written into the bare
 //! mount point while extstore was not running (tools keep writing to

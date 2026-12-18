@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! libfuse3 high-level callbacks (macFUSE Darwin flavour).
 //!
 //! Callbacks translate between libfuse and the union layer (`union.rs`):

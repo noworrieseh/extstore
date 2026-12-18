@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 /*
  * fuse_main() and fuse_new() are macros / static inline functions in
  * libfuse3 that pick versioned and $DARWIN symbols at compile time, so

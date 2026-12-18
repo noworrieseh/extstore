@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! The child side of the supervisor protocol (`protocol.rs`).
 //!
 //! Active only when the mount was started with `EXTSTORE_SUPERVISOR_FD`;

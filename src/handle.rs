@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Andrew Selkirk
+// SPDX-License-Identifier: MIT
+
 //! Open file and directory handles stored in `fuse_file_info::fh`.
 //!
 //! Every handle is a `Box<Handle>` turned into a raw pointer, so any
