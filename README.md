@@ -4,7 +4,7 @@ A macFUSE filesystem that keeps a directory (e.g. `~/.cache`) always
 available while storing its bulk on an external drive. See
 [DESIGN.md](DESIGN.md).
 
-**Status:** milestone 11. Reads come from the internal tree, then the
+**Status:** milestone 13. Reads come from the internal tree, then the
 external drive while it is connected; changes land on the internal tree and
 are copied to the drive (right away, or when it is plugged back in).
 Deletes and renames made while the drive was away are applied to it when it
@@ -17,7 +17,10 @@ the internal drive and do not count toward the limit.
 Every mount is listed in one config file and run by one supervisor
 (`extstore daemon`), which a single LaunchAgent starts at login. Each mount
 is its own process, so one that crashes is restarted without touching the
-others.
+others. The supervisor watches volumes with DiskArbitration: mounts learn
+at once when their drive comes or goes, and ejecting the drive waits (up
+to 2 s) for a copy to it that is in progress, so nothing is left
+half-written on it.
 
 ## Commands
 
@@ -82,8 +85,10 @@ running supervisor it reads the files.
 `stop` and `remove` edit it (keeping comments); you can edit it too. The
 supervisor notices a change on its own (or on `extstore reload`, or SIGHUP)
 and touches only the mounts whose entry changed: new ones start, removed or
-disabled ones stop, ones whose mount options changed restart (a busy one
-stays up and is retried every 5 s). A file that does not parse or validate
+disabled ones stop, new limits (`max_local`, `min_free`, `evict_interval`,
+`promote_after`) apply to the running mount at once, and ones whose other
+mount options changed restart (a busy one stays up and is retried every
+5 s; adding or removing `max_local` also restarts). A file that does not parse or validate
 is not applied; `status` says why. Unknown keys are errors.
 
 ```toml
@@ -236,7 +241,8 @@ runs everything:
 | `tests/supervised.rs` | the child side of the supervisor protocol, driven through a socketpair: `ready`, drive and stats messages, `stop` (and `busy`), unknown messages, unmounting when the supervisor goes away (also while busy), exit codes 78 and 75 |
 | `tests/daemon.rs` | the supervisor: two mounts, a crashed child restarted and the other untouched, the crash-loop limit, a config error not retried, a disabled mount, log rotation, SIGTERM (also with a busy mount), the supervisor killed and replaced, one instance only, a bad config |
 | `tests/manage.rs` | `add` while running, `stop`/`start`/`restart` (busy, `--force`), `status --json`, `remove` putting everything back (internal copy, drive-only files, a pending delete, pins, xattrs), its refusals, `--keep-data`, `--delete-external`, an interrupted `remove` resumed and never remounted meanwhile |
-| `tests/reload.rs` | config edits picked up: added, changed (restart), supervisor-only (no restart), disabled, enabled, removed; a bad config not applied and `status` saying so; `extstore reload` and SIGHUP; a busy mount restarted once free; a failed mount retried when its entry changes |
+| `tests/reload.rs` | config edits picked up: added, changed (restart), supervisor-only (no restart), disabled, enabled, removed; a bad config not applied and `status` saying so; `extstore reload` and SIGHUP; a busy mount restarted once free; a failed mount retried when its entry changes; a lower `max_local` evicting without a restart |
+| `tests/diskarb.rs` | the supervisor's DiskArbitration watcher: a detached and re-attached drive image reaches the mount at once (its own poll slowed to 10 s), and an eject in the middle of a write-back copy waits until the file is complete on the drive |
 | `tests/setup.rs` | `add` moves an existing folder in and writes the config entry, and the supervisor mounts it with the files reaching the drive; `setup --no-load` writes the agent (one, running `extstore daemon`, with `HOME`); a symlink to the drive replaced by a folder; refusing a file and an entry that would break the config; refusing an unknown non-empty folder; files written while unmounted adopted (and winning); restart after `kill -9` clears the dead mount |
 | `tests/pins.rs` | pinned files are never evicted and not counted toward the limit, and count again once unpinned; the xattr values (`1`, `inherited`, the root's list) and that nothing is stored on backing files; pinning copies drive-only folders in, also when pinned while the drive is away; pins survive rename-over, move with renames, outlast deletes, and `--prune` drops them; the command and the xattr follow the same rules; the mount is found from a path with the default layout, also when not running; `--min-free` holds copy-in back; `XATTR_CREATE`/`XATTR_REPLACE`; drive files appearing under a pin are copied in when opened; copy-in is retried after a failure; a yank during copy-in leaves only complete files; listing several mounts, a folder, `status`'s pins line, `--prune` refused without the drive |
 | `tests/xattrs.rs` | `com.apple.*` names stored as `org.apple.*` and back, attribute changes written back (and removals), changes in place on drive-only files, the backing volume's own attributes and stray `org.extstore.*` ones hidden |
@@ -264,7 +270,8 @@ their own, so `status` and `agent` never look at a real `local.extstore`.
 
 Some variables are read by extstore itself, for tests:
 `EXTSTORE_STATS_INTERVAL_MS` (10000) is how often a supervised mount sends
-`stats`, `EXTSTORE_TEST_RESTORE_FAIL_AFTER` stops `remove` after that many
+`stats`, `EXTSTORE_TEST_NO_DISKARB` turns the supervisor's volume watcher
+off, `EXTSTORE_TEST_RESTORE_FAIL_AFTER` stops `remove` after that many
 copied files,
 `EXTSTORE_PIN_RETRY_SECS` (60) is how long copy-in waits before trying
 again, and `EXTSTORE_TEST_WRITEBACK_PAUSE_MS` holds the first write-back copy on

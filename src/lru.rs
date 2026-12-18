@@ -50,9 +50,12 @@ const MTIME_SLACK_SECS: i64 = 2;
 pub type FileKey = (u64, u64);
 
 pub struct Cache {
-    pub limit: Option<u64>,
-    interval: Duration,
-    promote_after: u32,
+    /// Whether there is a limit at all (fixed at start: it decides which
+    /// threads run), and its value, which can change (`set_limits`).
+    has_limit: bool,
+    limit: AtomicU64,
+    interval_ms: AtomicU64,
+    promote_after: std::sync::atomic::AtomicU32,
     /// Local files currently open through the mount, by inode.
     open: Mutex<HashMap<FileKey, u32>>,
     /// Last open through the mount, by path.
@@ -74,9 +77,10 @@ pub struct Cache {
 impl Cache {
     pub fn new(limit: Option<u64>, interval: Duration, promote_after: u32) -> Self {
         Cache {
-            limit,
-            interval,
-            promote_after,
+            has_limit: limit.is_some(),
+            limit: AtomicU64::new(limit.unwrap_or(0)),
+            interval_ms: AtomicU64::new(interval.as_millis() as u64),
+            promote_after: std::sync::atomic::AtomicU32::new(promote_after),
             open: Mutex::new(HashMap::new()),
             accessed: Mutex::new(HashMap::new()),
             hits: Mutex::new(HashMap::new()),
@@ -88,6 +92,20 @@ impl Cache {
             pinned_usage: AtomicU64::new(0),
             warned_absent: AtomicBool::new(false),
         }
+    }
+
+    /// The size limit, if there is one.
+    pub fn limit(&self) -> Option<u64> {
+        self.has_limit.then(|| self.limit.load(Ordering::Relaxed))
+    }
+
+    /// Change the limit's value, the check interval and the promotion
+    /// threshold while running. Whether there is a limit cannot change.
+    pub fn set_limits(&self, limit: u64, interval: Duration, promote_after: u32) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.interval_ms.store(interval.as_millis().max(1000) as u64, Ordering::Relaxed);
+        self.promote_after.store(promote_after, Ordering::Relaxed);
+        self.kick();
     }
 
     pub fn key(st: &libc::stat) -> FileKey {
@@ -146,14 +164,15 @@ impl Cache {
     /// A drive-only file was opened for reading.
     pub fn opened_drive(&self, rel: &[u8], size: u64) {
         log::debug!(target: "progress", "opened from the drive: {}", String::from_utf8_lossy(rel));
-        let Some(limit) = self.limit else { return };
-        if self.promote_after == 0 || size > limit / 10 {
+        let Some(limit) = self.limit() else { return };
+        let promote_after = self.promote_after.load(Ordering::Relaxed);
+        if promote_after == 0 || size > limit / 10 {
             return;
         }
         let mut hits = self.hits.lock().unwrap();
         let n = hits.entry(rel.to_vec()).or_default();
         *n += 1;
-        if *n == self.promote_after {
+        if *n >= promote_after {
             hits.remove(rel);
             drop(hits);
             self.promote_q.lock().unwrap().push_back(rel.to_vec());
@@ -169,7 +188,8 @@ impl Cache {
 
     fn wait_kick(&self) {
         let g = self.kicked.lock().unwrap();
-        let (mut g, _) = self.kick_cv.wait_timeout_while(g, self.interval, |k| !*k).unwrap();
+        let interval = Duration::from_millis(self.interval_ms.load(Ordering::Relaxed));
+        let (mut g, _) = self.kick_cv.wait_timeout_while(g, interval, |k| !*k).unwrap();
         *g = false;
     }
 }
@@ -243,7 +263,7 @@ impl ExtStore {
 
     /// One eviction pass. Returns the local usage afterwards.
     pub fn evict_pass(&self) -> u64 {
-        let Some(limit) = self.cache.limit else { return 0 };
+        let Some(limit) = self.cache.limit() else { return 0 };
         let (mut total, mut cands, pinned) = self.scan_local();
         self.cache.usage.store(total, Ordering::Relaxed);
         self.cache.pinned_usage.store(pinned, Ordering::Relaxed);
@@ -326,7 +346,7 @@ impl ExtStore {
 
     /// Evictor thread; never returns.
     pub fn run_evictor(&'static self) {
-        if let Some(limit) = self.cache.limit {
+        if let Some(limit) = self.cache.limit() {
             let (total, _, pinned) = self.scan_local();
             self.cache.usage.store(total, Ordering::Relaxed);
             self.cache.pinned_usage.store(pinned, Ordering::Relaxed);

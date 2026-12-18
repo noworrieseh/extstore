@@ -152,7 +152,7 @@ fn send_stats() {
     let cache = &fs.cache;
     send(&FromChild::Stats {
         journal_pending: fs.journal.as_ref().map_or(0, |j| j.len() as u64),
-        local_bytes: cache.limit.map(|_| {
+        local_bytes: cache.limit().map(|_| {
             cache.usage.load(Ordering::Relaxed) + cache.pinned_usage.load(Ordering::Relaxed)
         }),
     });
@@ -213,6 +213,12 @@ fn handle(line: &str) {
                 ext.refresh();
             }
         }
+        Ok(ToChild::SetLimits { max_local, evict_interval, promote_after, min_free }) => {
+            send(&match set_limits(max_local, evict_interval, promote_after, min_free) {
+                Ok(()) => FromChild::Ok,
+                Err(message) => FromChild::Error { message },
+            });
+        }
         Ok(ToChild::PrepareEject { uuid }) => {
             std::thread::Builder::new()
                 .name("extstore-eject".into())
@@ -249,6 +255,43 @@ fn prepare_eject(uuid: &str) {
     } else {
         log::info!("the drive is being ejected; write-back paused, nothing in flight");
     }
+}
+
+/// Apply new limits, and record them in `state/mount-info` for `pins`.
+fn set_limits(max_local: Option<u64>, evict_interval: u64, promote_after: u32, min_free: u64) -> Result<(), String> {
+    let fs = fs::get();
+    if max_local.is_some() != fs.cache.limit().is_some() {
+        return Err("adding or removing max_local needs a restart".into());
+    }
+    if let Some(limit) = max_local {
+        fs.cache.set_limits(limit, Duration::from_secs(evict_interval.max(1)), promote_after);
+    }
+    fs.pins.set_min_free(min_free);
+    log::info!(
+        "new limits: {}min-free {} MB, check every {evict_interval}s, promote after {promote_after} opens",
+        max_local.map(|l| format!("max-local {} MB, ", l >> 20)).unwrap_or_default(),
+        min_free >> 20
+    );
+    if let Some(l) = LINK.get()
+        && let Some(state) = l.log.parent()
+    {
+        let f = crate::commands::mount_info_file(state);
+        if let Ok(text) = std::fs::read_to_string(&f) {
+            let mut out: String = text
+                .lines()
+                .filter(|l| !l.starts_with("min-free=") && !l.starts_with("max-local="))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            out += &format!("min-free={min_free}\n");
+            if let Some(m) = max_local {
+                out += &format!("max-local={m}\n");
+            }
+            if let Err(e) = std::fs::write(&f, out) {
+                log::warn!("updating {}: {e}", f.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Wait until the write-back worker has applied every journal entry.

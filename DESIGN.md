@@ -222,7 +222,8 @@ xattr -p org.extstore.pins ~/.cache                                   # list, fr
 * The external drive is identified by volume UUID, not by mount path: pinned
   with `--external-uuid`, or learned on first sight and kept in
   `state/external-uuid` (delete it to switch drives). Presence is polled
-  once a second; DiskArbitration callbacks can replace that later.
+  once a second, or every 10 s under a supervisor that watches volumes
+  with DiskArbitration and tells the mount at once (see below).
 * libfuse's `auto_cache` is on: opening a file drops the kernel's cached
   data if the file changed behind the kernel's back. libfuse gives every
   name its own node, so the names of a hard-linked file are cached
@@ -277,10 +278,14 @@ every child that way and exits 0.
 **Reload.** The tick checks the config file's mtime, size and inode; once
 a change has been stable for 500 ms (or on SIGHUP, or `extstore reload`)
 the new config is compared with the running mounts. New entries start;
-removed or disabled ones stop; ones whose command line changed restart (a
-busy one stays up and the stop is retried every 5 s); changes only the
-supervisor uses (the crash policy, `restore_on_remove`) apply in place; a
-failed mount whose entry changed is tried again. A file that does not parse
+removed or disabled ones stop; new values of `max_local`, `min_free`,
+`evict_interval` and `promote_after` go to the running mount
+(`set-limits`), which applies them at once (a lower limit evicts right
+away) and updates `state/mount-info`; adding or removing `max_local`, or
+any other change to the command line, restarts the mount (a busy one stays
+up and the stop is retried every 5 s); changes only the supervisor uses
+(the crash policy, `restore_on_remove`) apply in place; a failed mount
+whose entry changed is tried again. A file that does not parse
 or validate is not applied, and `status` shows why.
 
 **Control socket.** `control.sock` next to the config (mode 0600, peer uid
@@ -302,6 +307,19 @@ back the way the mount showed them: stored `org.apple.X` becomes
 `org.extstore.*` go. Every step skips what is done, so running it again
 after an interruption finishes the job. Then the entry and the support
 folder are deleted; the drive folder stays unless `--delete-external`.
+
+**Volumes.** A supervisor thread runs a DiskArbitration session
+(`src/diskarb.rs`). When a disk appears, disappears or has its volume
+mounted or unmounted, the mounts on that volume (matched by UUID) get
+`drive-changed` and check their drive at once; they poll only every 10 s
+otherwise. Before an eject, DiskArbitration asks for approval: the
+supervisor sends `prepare-eject` to the mounts on that volume, each holds
+write-back (no new copies for 10 s) and waits up to 1.8 s for the copy in
+progress, and answers `eject-ok`; the eject is approved once all have
+answered, or after 2 s. It is never refused, only delayed, so no temp file
+is left half-copied on the drive. (Copies from the drive, for pins and
+promotion, are not held; an open file on the drive fails the eject as
+before.)
 
 **Logs.** Per mount `state/extstore.log`, the supervisor's
 `supervisor.log`, both written only by the supervisor and rotated by size
@@ -359,9 +377,9 @@ Mount points and the files under them:
 10. **Reload**: config edits, SIGHUP, `extstore reload`. *(done)*
 11. **Single agent**: `setup`, `agent install | uninstall | restart`. *(done)*
 12. **DiskArbitration** in the supervisor: drive events forwarded to the
-    mounts, and an eject held until in-flight copies finish.
+    mounts, and an eject held until in-flight copies finish. *(done)*
 13. **Live limits**: `max_local` and the other limits changed without a
-    restart.
+    restart. *(done)*
 
 ## Known gaps
 
@@ -373,13 +391,13 @@ Mount points and the files under them:
 * A mount that is SIGKILLed while busy (a stop that escalated) leaves a
   dead mount until its next start clears it; programs using it get
   `ENXIO` meanwhile.
-* Changing `max_local` or another limit restarts the mount (milestone 13
-  makes them live).
+* Adding or removing `max_local` (rather than changing its value) restarts
+  the mount.
 
-* Presence is polled once a second. DiskArbitration would report an eject
-  before the volume goes away, which would close the window in which
-  operations race a vanishing drive and could delay an eject until an
-  in-flight copy finishes.
+* A mount run without the supervisor (or with `EXTSTORE_TEST_NO_DISKARB`)
+  still polls its drive once a second, and an eject does not wait for a
+  copy in progress; the temp file it leaves is removed when the drive
+  returns.
 * Hard links become separate files on the drive, and a write through one
   name is written back under that name only: the drive's copies of the
   other names stay stale until eviction notices they differ and writes

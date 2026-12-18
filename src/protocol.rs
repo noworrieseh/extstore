@@ -72,6 +72,10 @@ pub enum ToChild {
     /// The volume with this UUID is about to be ejected: finish the copy in
     /// progress, start no new ones, then answer `eject-ok`.
     PrepareEject { uuid: String },
+    /// New limits, applied without a restart; answered `ok`. Adding or
+    /// removing the limit (`max_local` from or to none) needs a restart and
+    /// is answered `error`.
+    SetLimits { max_local: Option<u64>, evict_interval: u64, promote_after: u32, min_free: u64 },
 }
 
 /// One message as a line, newline included.
@@ -124,6 +128,8 @@ mod tests {
             ToChild::DriveWatch,
             ToChild::DriveChanged { uuid: "6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into() },
             ToChild::PrepareEject { uuid: "6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into() },
+            ToChild::SetLimits { max_local: Some(1 << 30), evict_interval: 30, promote_after: 2, min_free: 1 << 30 },
+            ToChild::SetLimits { max_local: None, evict_interval: 5, promote_after: 0, min_free: 0 },
         ] {
             assert_eq!(decode::<ToChild>(&encode(&m)).unwrap(), m);
         }
@@ -132,7 +138,8 @@ mod tests {
 
     #[test]
     fn unknown_or_bad_lines() {
-        assert!(decode::<ToChild>("{\"msg\":\"set-limits\",\"max_local\":1}").is_err());
+        assert!(decode::<ToChild>("{\"msg\":\"set-limits\",\"max_local\":1}").is_err(), "missing fields");
+        assert!(decode::<ToChild>("{\"msg\":\"set-everything\"}").is_err());
         assert_eq!(encode(&ToChild::PrepareEject { uuid: "U".into() }), "{\"msg\":\"prepare-eject\",\"uuid\":\"U\"}\n");
         assert!(decode::<ToChild>("not json").is_err());
         assert!(decode::<FromChild>("{}").is_err());

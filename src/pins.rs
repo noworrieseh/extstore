@@ -28,7 +28,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -272,8 +272,9 @@ fn ident(path: &Path) -> Option<Ident> {
 /// Pins as the mount sees them.
 pub struct Pins {
     state: PathBuf,
-    /// Keep at least this much free on the internal volume when copying in.
-    pub min_free: u64,
+    /// Keep at least this much free on the internal volume when copying in
+    /// (`min_free`, `set_min_free`).
+    min_free: AtomicU64,
     cur: RwLock<(Set, Option<Ident>)>,
     /// Pins (or single files under pins) to copy in from the drive.
     queue: Mutex<VecDeque<Vec<u8>>>,
@@ -282,6 +283,14 @@ pub struct Pins {
 }
 
 impl Pins {
+    pub fn min_free(&self) -> u64 {
+        self.min_free.load(Ordering::Relaxed)
+    }
+
+    pub fn set_min_free(&self, v: u64) {
+        self.min_free.store(v, Ordering::Relaxed);
+    }
+
     pub fn open(state: &Path, min_free: u64) -> Self {
         let path = pins_file(state);
         let id = ident(&path);
@@ -294,7 +303,7 @@ impl Pins {
         }
         Pins {
             state: state.to_path_buf(),
-            min_free,
+            min_free: AtomicU64::new(min_free),
             cur: RwLock::new((set, id)),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
@@ -546,7 +555,7 @@ impl ExtStore {
                     let size = est.st_size.max(0) as u64;
                     if est.st_mode & libc::S_IFMT == libc::S_IFREG {
                         match self.local_free() {
-                            Some(free) if free >= size.saturating_add(self.pins.min_free) => {}
+                            Some(free) if free >= size.saturating_add(self.pins.min_free()) => {}
                             Some(_) => return Err(Stop::LowDisk),
                             None => {}
                         }
@@ -633,7 +642,7 @@ impl ExtStore {
                 if !self.pins.warned_low.swap(true, Ordering::Relaxed) {
                     log::warn!(
                         "pinned files are waiting: copying them in would leave less than {} MB free on the internal drive (--min-free)",
-                        self.pins.min_free >> 20
+                        self.pins.min_free() >> 20
                     );
                 }
             } else if done.failed == 0 {

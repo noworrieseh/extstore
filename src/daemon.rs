@@ -1129,9 +1129,23 @@ impl Supervisor {
 // ------------------------------------------------------------------ reload
 
 /// Whether a change from `a` to `b` needs the mount restarted: anything
-/// that ends up on the child's command line.
+/// on the child's command line except the limits it can change live
+/// (`set-limits`). Adding or removing `max_local` needs a restart: it
+/// decides which threads the mount runs.
 fn needs_restart(a: &MountConf, b: &MountConf) -> bool {
-    a.child_args() != b.child_args()
+    if a.max_local.is_some() != b.max_local.is_some() {
+        return true;
+    }
+    let mut b2 = b.clone();
+    b2.max_local = a.max_local;
+    b2.min_free = a.min_free;
+    b2.evict_interval = a.evict_interval;
+    b2.promote_after = a.promote_after;
+    a.child_args() != b2.child_args()
+}
+
+fn limits_differ(a: &MountConf, b: &MountConf) -> bool {
+    (a.max_local, a.min_free, a.evict_interval, a.promote_after) != (b.max_local, b.min_free, b.evict_interval, b.promote_after)
 }
 
 impl Supervisor {
@@ -1257,6 +1271,19 @@ impl Supervisor {
                 if needs_restart(&old, m) {
                     changes.push(format!("'{}': changed; restarting it", m.name));
                     self.stop(i, StopMode::Reconfig { then_start: true });
+                } else if limits_differ(&old, m) {
+                    if let Some(p) = self.kids[i].proc.as_mut() {
+                        send(
+                            p,
+                            &ToChild::SetLimits {
+                                max_local: m.max_local,
+                                evict_interval: m.evict_interval,
+                                promote_after: m.promote_after,
+                                min_free: m.min_free,
+                            },
+                        );
+                    }
+                    changes.push(format!("'{}': limits changed; applied without a restart", m.name));
                 } else {
                     changes.push(format!("'{}': updated (no restart needed)", m.name));
                 }
@@ -1341,4 +1368,32 @@ fn send(p: &mut Proc, m: &ToChild) {
 
 fn signal_child(c: &Child, sig: i32) {
     unsafe { libc::kill(c.id() as libc::pid_t, sig) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount(extra: &str) -> MountConf {
+        let text = format!("[[mount]]\nmountpoint = \"/m\"\nexternal = \"/Volumes/X/m\"\n{extra}\n");
+        Config::parse(&text, Path::new("/Users/u")).unwrap().mounts.remove(0)
+    }
+
+    #[test]
+    fn what_needs_a_restart() {
+        let base = mount("max_local = \"20G\"");
+        // Limits change live.
+        for live in ["max_local = \"5G\"", "max_local = \"20G\"\nmin_free = \"2G\"", "max_local = \"20G\"\nevict_interval = 5", "max_local = \"20G\"\npromote_after = 0"] {
+            let m = mount(live);
+            assert!(!needs_restart(&base, &m) && limits_differ(&base, &m), "{live}");
+        }
+        // The supervisor's own settings: neither.
+        let m = mount("max_local = \"20G\"\ncrash_loop_limit = 9");
+        assert!(!needs_restart(&base, &m) && !limits_differ(&base, &m));
+        // Adding or removing the limit, or anything else on the command line.
+        for restart in ["", "max_local = \"20G\"\noptions = [\"backend=fskit\"]", "max_local = \"20G\"\nlocal = \"/l\""] {
+            assert!(needs_restart(&base, &mount(restart)), "{restart:?}");
+        }
+        assert!(needs_restart(&mount(""), &base));
+    }
 }

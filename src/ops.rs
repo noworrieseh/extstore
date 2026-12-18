@@ -177,7 +177,7 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
             .name("extstore-pins".into())
             .spawn(|| fs::get().run_pinner())
             .expect("spawning pinner");
-        if fs.cache.limit.is_some() {
+        if fs.cache.limit().is_some() {
             std::thread::Builder::new()
                 .name("extstore-evict".into())
                 .spawn(|| fs::get().run_evictor())

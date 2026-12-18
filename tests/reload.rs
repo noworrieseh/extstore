@@ -174,3 +174,32 @@ fn a_failed_mount_is_retried_when_its_entry_changes() {
     wait_mounted(&d, &fx.root.join("mnt-a2"));
     assert!(!is_mounted(&mnt(&fx, "a")));
 }
+
+#[test]
+fn a_lower_limit_applies_without_a_restart() {
+    let Some(fx) = Fixture::new("reload-limit") else { return };
+    let d = Daemon::start(&fx, &mount_toml(&fx, "a", "max_local = \"20M\"\nevict_interval = 1"), "info");
+    let a = mnt(&fx, "a");
+    wait_mounted(&d, &a);
+    d.wait_count("'a' is mounted at", 1);
+    let a1 = d.pid_of("a");
+    let blob = "x".repeat(1 << 20);
+    for i in 0..4 {
+        write(a.join(format!("f{i}.bin")), &blob);
+    }
+    let journal = fx.root.join("a/state/journal.log");
+    assert!(wait_for(Duration::from_secs(30), || fs::metadata(&journal).map(|m| m.len() == 0).unwrap_or(true)), "on the drive");
+    let local_files = || fs::read_dir(fx.root.join("a/local")).map(|r| r.count()).unwrap_or(0);
+    assert_eq!(local_files(), 4, "all local under 20 MB");
+
+    // 2 MB: files are evicted by the same process.
+    set_config(&fx, &mount_toml(&fx, "a", "max_local = \"2M\"\nevict_interval = 1"));
+    d.wait_count("'a': limits changed; applied without a restart", 1);
+    assert!(wait_for(Duration::from_secs(30), || local_files() <= 1), "evicted down to the new limit: {} left", local_files());
+    assert_eq!(d.pid_of("a"), a1, "not restarted");
+    assert!(common::child_log(&fx, "a").contains("new limits: max-local 2 MB"), "{}", common::child_log(&fx, "a"));
+    let info = fs::read_to_string(fx.root.join("a/state/mount-info")).unwrap();
+    assert!(info.contains(&format!("max-local={}", 2 << 20)), "{info}");
+    // Evicted files are still there, from the drive.
+    assert_eq!(fs::read_to_string(a.join("f0.bin")).unwrap().len(), 1 << 20);
+}
