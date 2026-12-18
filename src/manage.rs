@@ -127,7 +127,7 @@ fn agent_uninstall(home: &Path, no_load: bool) -> Result<(), String> {
     let path = agent::plist_path(home);
     if !no_load && agent::is_loaded() {
         // SIGTERM: the supervisor stops every mount, then exits.
-        agent::unload().map_err(|e| format!("launchctl bootout: {e}"))?;
+        agent::unload_and_wait().map_err(|e| format!("launchctl bootout: {e}"))?;
         println!("supervisor stopped");
     }
     match std::fs::remove_file(&path) {

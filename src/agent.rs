@@ -107,17 +107,47 @@ pub fn load(path: &Path) -> io::Result<()> {
 }
 
 /// `launchctl bootout gui/<uid>/<label>`: stop (SIGTERM) and unload it.
+/// It can return before the job is gone; see `unload_and_wait`.
 pub fn unload() -> io::Result<()> {
     launchctl(&["bootout", &format!("{}/{}", gui_domain(), label())])
 }
 
+/// `unload`, then wait until launchd no longer has the job, i.e. the
+/// supervisor has stopped its mounts and exited (its own escalation ends
+/// within 15 s a mount).
+pub fn unload_and_wait() -> io::Result<()> {
+    unload()?;
+    let t0 = std::time::Instant::now();
+    while is_loaded() {
+        if t0.elapsed() > std::time::Duration::from_secs(120) {
+            return Err(io::Error::other("the supervisor did not exit within 2 minutes"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 /// Restart it (e.g. after `make install`): `bootout`, which sends SIGTERM
-/// so the supervisor stops its mounts cleanly, then `bootstrap`.
+/// so the supervisor stops its mounts cleanly, then `bootstrap`. `bootout`
+/// can return while the old supervisor is still stopping its mounts, and
+/// launchd refuses to load the job again until it has gone, so wait for
+/// that (the supervisor's own stop escalation ends within 15 s a mount).
 pub fn restart(path: &Path) -> io::Result<()> {
     if is_loaded() {
-        unload()?;
+        unload_and_wait()?;
     }
-    load(path)
+    // launchd may still be tidying up the old job for a moment.
+    let mut tries = 0;
+    loop {
+        match load(path) {
+            Err(e) if tries < 20 => {
+                tries += 1;
+                log::debug!("bootstrap: {e}; retrying");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            r => return r,
+        }
+    }
 }
 
 #[cfg(test)]
