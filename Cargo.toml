@@ -3,6 +3,7 @@ name = "extstore"
 version = "0.1.0"
 edition = "2024"
 description = "Layered internal/external cache filesystem for macOS (macFUSE, libfuse3)"
+license = "MIT"
 publish = false
 build = "build.rs"
 

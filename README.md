@@ -368,3 +368,7 @@ drive in the background, and the internal copy shrinks to the limit as
 those copies complete. If `~/.cache` is currently a symlink to a folder
 on the drive, pass that folder as `--external`: its contents are used as
 they are.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
