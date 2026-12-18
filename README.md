@@ -4,7 +4,12 @@
 
 A macFUSE filesystem that keeps a directory (e.g. `~/.cache`) always
 available while storing its bulk on an external drive. See
-[DESIGN.md](DESIGN.md).
+[DESIGN.md](DESIGN.md), and the site at
+<https://noworrieseh.github.io/extstore/>.
+
+```sh
+curl -fsSL https://noworrieseh.github.io/extstore/install | sh
+```
 
 **Status:** milestone 13. Reads come from the internal tree, then the
 external drive while it is connected; changes land on the internal tree and

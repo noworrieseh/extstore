@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>extstore: keep a folder on your Mac, its bulk on an external drive</title>
+<meta name="description" content="extstore is a macFUSE filesystem for macOS that keeps a folder such as ~/.cache always available while storing its bulk on an external drive, with write-back, a size limit, pins and safe ejects.">
+<meta name="theme-color" content="#0b0e14">
+<meta property="og:title" content="extstore: keep the folder on your Mac, the bulk on a drive">
+<meta property="og:description" content="A macFUSE filesystem for ~/.cache and other big folders. Install with a single command.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e14'/%3E%3Crect x='7' y='8' width='18' height='6' rx='2' stroke='%232dd4bf' stroke-width='2.5' fill='none'/%3E%3Crect x='7' y='18' width='18' height='6' rx='2' stroke='%232dd4bf' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #171d2b;
+    --border: #232a3a;
+    --text: #d7dce6;
+    --muted: #8b94a7;
+    --heading: #f1f4fa;
+    --accent: #2dd4bf;
+    --accent-dim: rgba(45, 212, 191, .12);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 4.5rem; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.65 var(--sans); -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  code, pre, kbd { font-family: var(--mono); }
+  code { font-size: .9em; background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px; padding: .1em .35em; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 1.25rem; }
+
+  /* header */
+  header.top {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(11, 14, 20, .85); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 3.5rem; }
+  .brand { font: 700 1.1rem var(--mono); color: var(--heading); }
+  .brand span { color: var(--accent); }
+  .brand:hover { text-decoration: none; }
+  nav { display: flex; gap: 1.4rem; font-size: .92rem; }
+  nav a { color: var(--muted); }
+  nav a:hover { color: var(--heading); text-decoration: none; }
+  @media (max-width: 640px) { nav a.hide-sm { display: none; } }
+
+  /* hero */
+  .hero { padding: 5rem 1.25rem 3.5rem; }
+  .eyebrow { font: .8rem var(--mono); color: var(--accent); letter-spacing: .08em; text-transform: uppercase; }
+  h1 { margin: .6rem 0 1rem; font-size: clamp(2rem, 5vw, 3.2rem); line-height: 1.12; color: var(--heading); letter-spacing: -.02em; }
+  .lead { max-width: 40rem; font-size: 1.15rem; color: var(--muted); margin: 0 0 2rem; }
+  .lead code { color: var(--text); }
+
+  /* terminal / install block */
+  .term { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .term-bar { display: flex; align-items: center; justify-content: space-between; padding: .45rem .9rem; border-bottom: 1px solid var(--border); background: var(--surface-2); font: .75rem var(--mono); color: var(--muted); }
+  .term pre { margin: 0; padding: 1rem 1.1rem; overflow-x: auto; font-size: .92rem; line-height: 1.6; }
+  .term .p { color: var(--accent); user-select: none; }
+  .term .c { color: #5d6780; }
+  .two > *, .steps > *, .install pre { min-width: 0; }  /* let long commands scroll inside their box */
+  .grid.four { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .install { display: flex; align-items: stretch; max-width: 40rem; }
+  .install pre { flex: 1; }
+  .copy {
+    border: 0; border-left: 1px solid var(--border); background: transparent; color: var(--muted);
+    font: .8rem var(--mono); padding: 0 1.1rem; cursor: pointer;
+  }
+  .copy:hover { color: var(--heading); background: var(--surface-2); }
+  .copy.done { color: var(--accent); }
+  .note { margin: .8rem 0 0; font-size: .88rem; color: var(--muted); }
+  .cta { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.75rem; }
+  .btn { display: inline-block; padding: .55rem 1.1rem; border-radius: 8px; border: 1px solid var(--border); color: var(--heading); font-size: .93rem; }
+  .btn:hover { text-decoration: none; border-color: #3a4560; background: var(--surface); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #05231f; font-weight: 600; }
+  .btn.primary:hover { background: #5eead4; border-color: #5eead4; }
+
+  /* sections */
+  section { padding: 3rem 0; border-top: 1px solid var(--border); }
+  h2 { margin: 0 0 .5rem; font-size: 1.6rem; color: var(--heading); letter-spacing: -.01em; }
+  .sub { margin: 0 0 2rem; color: var(--muted); max-width: 42rem; }
+  h3 { margin: 0 0 .4rem; font-size: 1.02rem; color: var(--heading); }
+
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.15rem 1.25rem; }
+  .card p { margin: 0; font-size: .94rem; color: var(--muted); }
+  .card h3 code { background: none; border: 0; padding: 0; color: var(--accent); }
+
+  .two { display: grid; gap: 1.25rem; grid-template-columns: 1fr 1fr; align-items: start; }
+  @media (max-width: 820px) { .two { grid-template-columns: 1fr; } }
+  .two h3 { margin-bottom: .6rem; }
+  ul.plain { margin: 0; padding-left: 1.1rem; color: var(--muted); font-size: .94rem; }
+  ul.plain li { margin: .35rem 0; }
+
+  .steps { display: grid; gap: 1.25rem; }
+  .steps .term { margin-top: .5rem; }
+
+  .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; font-size: .93rem; }
+  th, td { text-align: left; padding: .65rem 1rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font: 600 .75rem var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--surface-2); }
+  tr:last-child td { border-bottom: 0; }
+  td:first-child { white-space: nowrap; }
+  td:first-child code { background: none; border: 0; padding: 0; color: var(--accent); }
+  td:last-child { color: var(--muted); }
+
+  footer { border-top: 1px solid var(--border); padding: 2rem 0 3rem; color: var(--muted); font-size: .9rem; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: .75rem 2rem; justify-content: space-between; }
+  footer nav { gap: 1.2rem; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top"><span>~/</span>extstore</a>
+    <nav>
+      <a class="hide-sm" href="#how">How it works</a>
+      <a class="hide-sm" href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a class="hide-sm" href="#commands">Commands</a>
+      <a href="https://github.com/noworrieseh/extstore">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div class="eyebrow">macFUSE filesystem for macOS</div>
+    <h1>Keep the folder on your Mac.<br>Keep the bulk on a drive.</h1>
+    <p class="lead">
+      extstore mounts over a folder such as <code>~/.cache</code>. It stays readable and writable when the
+      external drive is unplugged, new files land on the internal disk and are copied to the drive in the
+      background, and the least recently used files make room once they are safely on it.
+    </p>
+    <div class="term install">
+      <pre id="cmd"><span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install | sh</pre>
+      <button class="copy" id="copy" type="button" aria-label="Copy the install command">Copy</button>
+    </div>
+    <p class="note">Installs the latest release into <code>~/.local/bin</code> after checking its SHA-256. Needs macOS&nbsp;26 or later and <a href="https://macfuse.github.io/">macFUSE</a>&nbsp;5.x.</p>
+    <div class="cta">
+      <a class="btn primary" href="#install">Install options</a>
+      <a class="btn" href="https://github.com/noworrieseh/extstore/blob/main/README.md">Read the README</a>
+      <a class="btn" href="https://github.com/noworrieseh/extstore">View on GitHub</a>
+    </div>
+  </div>
+
+  <div class="wrap" style="padding-bottom:3.5rem">
+    <div class="steps">
+      <div class="term">
+        <div class="term-bar"><span>set up ~/.cache</span><span>zsh</span></div>
+<pre><span class="p">$ </span>mkdir -p /Volumes/External/cache
+<span class="p">$ </span>extstore setup --external /Volumes/External/cache \
+      --max-local 20G ~/.cache       <span class="c"># mount it, and start it at login</span>
+<span class="p">$ </span>extstore status
+<span class="p">$ </span>extstore pin ~/.cache/huggingface  <span class="c"># always keep this one local</span></pre>
+      </div>
+      <div class="term">
+        <div class="term-bar"><span>extstore pins ~/.cache</span><span>pins</span></div>
+<pre>PIN                            LOCAL  DRIVE ONLY       STATE
+huggingface/hub/models--foo  12.4 GB  -                complete
+pip/wheels                    340 MB  2 files, 1.1 GB  copying in
+<span class="c">3 pins · 12.7 GB local (not counted toward
+the 20.0 GB limit) · 1.1 GB still to copy in</span></pre>
+      </div>
+    </div>
+  </div>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <p class="sub">Each mount layers an internal copy of the folder over a folder on the external drive. The internal copy is always there; the drive is optional.</p>
+      <div class="grid four">
+        <div class="card"><h3>Reads</h3><p>A file comes from the internal copy if it is there, and from the drive otherwise, while the drive is connected. Drive files that keep being read are copied back in.</p></div>
+        <div class="card"><h3>Writes</h3><p>Every change lands on the internal copy first and goes into a journal. A write-back worker copies it to the drive right away, or when the drive is plugged back in.</p></div>
+        <div class="card"><h3>The drive goes away</h3><p>Nothing stops. Deletes and renames made meanwhile are applied to the drive when it returns, and files that live only on the drive come back with it.</p></div>
+        <div class="card"><h3>A size limit</h3><p>With <code>--max-local</code>, the least recently used files that are already safe on the drive are removed from the internal copy to stay under the limit.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>Features</h2>
+      <p class="sub">Built in Rust on macFUSE’s libfuse3, with one supervisor for every mount.</p>
+      <div class="grid">
+        <div class="card"><h3><code>pin</code> Pins</h3><p>Keep files or whole folders on the internal disk: never evicted, not counted toward the limit, and copied in from the drive if they are only there. Also settable with the <code>org.extstore.pinned</code> xattr.</p></div>
+        <div class="card"><h3><code>daemon</code> One supervisor</h3><p>A single LaunchAgent runs <code>extstore daemon</code>, which runs each mount as its own process and restarts a crashed one with back-off, without touching the others.</p></div>
+        <div class="card"><h3>Safe ejects</h3><p>The supervisor watches volumes with DiskArbitration. Mounts learn at once when their drive comes or goes, and an eject waits for a copy in progress so nothing is left half-written.</p></div>
+        <div class="card"><h3><code>config.toml</code> Live config</h3><p>One TOML file lists every mount. Edit it and the supervisor applies the change by itself: new limits reach the running mount, and only changed mounts restart.</p></div>
+        <div class="card"><h3><code>remove</code> Undo cleanly</h3><p>Removing a mount writes every pending change to the drive, then puts the folder back as it was, with the files that were only on the drive copied in. Interrupted? Run it again.</p></div>
+        <div class="card"><h3>Looks after itself</h3><p>Clears a dead mount left by a killed run, adopts files written into the bare folder while it was down, and refuses to hide files by mounting over a folder it does not know.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install</h2>
+      <p class="sub">The installer downloads a release, checks its checksum and puts one universal binary (Apple silicon and Intel) in <code>PREFIX/bin</code>. It does not touch your mounts or config.</p>
+      <div class="two">
+        <div class="steps">
+          <div>
+            <h3>Latest release</h3>
+            <div class="term"><pre><span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install | sh</pre></div>
+          </div>
+          <div>
+            <h3>Another prefix</h3>
+            <div class="term"><pre><span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --prefix /usr/local</pre></div>
+          </div>
+          <div>
+            <h3>A specific version</h3>
+            <div class="term"><pre><span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --version 0.1.0</pre></div>
+          </div>
+          <div>
+            <h3>Uninstall</h3>
+            <div class="term"><pre><span class="p">$ </span>extstore agent uninstall
+<span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --uninstall</pre></div>
+          </div>
+        </div>
+        <div class="steps">
+          <div>
+            <h3>From source</h3>
+            <div class="term"><pre><span class="p">$ </span>git clone https://github.com/noworrieseh/extstore.git
+<span class="p">$ </span>cd extstore &amp;&amp; make install</pre></div>
+          </div>
+          <div>
+            <h3>Read the script first</h3>
+            <div class="term"><pre><span class="p">$ </span>curl -fsSL https://noworrieseh.github.io/extstore/install -o install.sh
+<span class="p">$ </span>less install.sh &amp;&amp; sh install.sh</pre></div>
+          </div>
+          <div>
+            <h3>What it needs</h3>
+            <ul class="plain">
+              <li>macOS 26 or later, on Apple silicon or Intel.</li>
+              <li><a href="https://macfuse.github.io/">macFUSE</a> 5.x, which provides libfuse3.</li>
+              <li>To build from source: Rust (stable) and the Xcode command line tools.</li>
+              <li>After an upgrade, <code>extstore agent restart</code> switches running mounts to the new binary.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="commands">
+    <div class="wrap">
+      <h2>Commands</h2>
+      <p class="sub">Every command works on the mounts listed in <code>~/Library/Application Support/extstore/config.toml</code>.</p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+          <tbody>
+            <tr><td><code>setup</code></td><td>Add a mount and install the LaunchAgent that starts the supervisor at login</td></tr>
+            <tr><td><code>add</code>, <code>remove</code></td><td>Add a mount to the config, moving the folder’s contents in; remove one and put the folder back</td></tr>
+            <tr><td><code>start</code>, <code>stop</code>, <code>restart</code></td><td>Start, stop or restart one mount (and enable or disable it in the config)</td></tr>
+            <tr><td><code>status</code></td><td>State, drive, internal size, changes not yet on the drive, and pins, per mount (<code>--json</code> too)</td></tr>
+            <tr><td><code>reload</code></td><td>Apply <code>config.toml</code> now (the supervisor also notices edits by itself)</td></tr>
+            <tr><td><code>pin</code>, <code>unpin</code>, <code>pins</code></td><td>Keep paths on the internal disk, and list pins with their size and copy-in progress</td></tr>
+            <tr><td><code>agent</code></td><td><code>install</code>, <code>uninstall</code> or <code>restart</code> the LaunchAgent</td></tr>
+            <tr><td><code>daemon</code>, <code>mount</code></td><td>The supervisor, and a single mount run by hand</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="docs">
+    <div class="wrap">
+      <h2>Documentation</h2>
+      <p class="sub">The docs live in the repository.</p>
+      <div class="grid four">
+        <div class="card"><h3><a href="https://github.com/noworrieseh/extstore/blob/main/README.md">README.md</a></h3><p>Commands, options, the config file, pins, logs and testing.</p></div>
+        <div class="card"><h3><a href="https://github.com/noworrieseh/extstore/blob/main/DESIGN.md">DESIGN.md</a></h3><p>How the layers, journal, write-back, eviction and supervisor work, and the known gaps.</p></div>
+        <div class="card"><h3><a href="https://github.com/noworrieseh/extstore/releases">Releases</a></h3><p>Every version, with the universal binary and its checksum.</p></div>
+        <div class="card"><h3><a href="https://github.com/noworrieseh/extstore/issues">Issues</a></h3><p>Bugs and requests.</p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>MIT licensed. © 2026 Andrew Selkirk.</div>
+    <nav>
+      <a href="https://github.com/noworrieseh/extstore">GitHub</a>
+      <a href="https://github.com/noworrieseh/extstore/releases">Releases</a>
+      <a href="https://github.com/noworrieseh/extstore/issues">Issues</a>
+      <a href="https://github.com/noworrieseh/extstore/blob/main/LICENSE">License</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var btn = document.getElementById('copy');
+    var cmd = 'curl -fsSL https://noworrieseh.github.io/extstore/install | sh';
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      function done(ok) {
+        btn.textContent = ok ? 'Copied' : 'Press Ctrl+C';
+        btn.classList.toggle('done', ok);
+        setTimeout(function () { btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1800);
+      }
+      try {
+        navigator.clipboard.writeText(cmd).then(function () { done(true); }, function () { done(false); });
+      } catch (e) { done(false); }
+    });
+  })();
+</script>
+</body>
+</html>

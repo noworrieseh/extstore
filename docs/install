@@ -1,0 +1,124 @@
+#!/bin/sh
+# Copyright (c) 2026 Andrew Selkirk
+# SPDX-License-Identifier: MIT
+# install   download an extstore release, check its checksum and install the binary
+#
+# Usage:
+#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh
+#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --prefix /usr/local
+#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --version 0.1.0
+#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --uninstall
+#
+# Installs PREFIX/bin/extstore (PREFIX defaults to ~/.local). The binary is
+# replaced with a rename, so a running supervisor keeps its old copy until
+# `extstore agent restart`. Mounts and the config are not touched.
+#
+# POSIX sh (macOS /bin/sh), with curl, shasum, tar, mktemp and launchctl.
+
+repo=noworrieseh/extstore
+label=local.extstore
+
+die() {
+    printf 'extstore-install: %s\n' "$*" >&2
+    exit 1
+}
+
+say() {
+    printf '%s\n' "$*"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: install [--prefix DIR] [--version X.Y.Z] [--uninstall]
+
+  --prefix DIR      install into DIR/bin (default: ~/.local)
+  --version X.Y.Z   install that release (default: the latest)
+  --uninstall       remove DIR/bin/extstore
+EOF
+}
+
+agent_loaded() {
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1
+}
+
+main() {
+    prefix="$HOME/.local"
+    version=
+    uninstall=
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; shift ;;
+        --prefix=*) prefix=${1#--prefix=} ;;
+        --version) [ $# -ge 2 ] || die "--version needs a version"; version=${2#v}; shift ;;
+        --version=*) version=${1#--version=}; version=${version#v} ;;
+        --uninstall) uninstall=1 ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    bin="$prefix/bin/extstore"
+
+    [ "$(uname -s)" = Darwin ] || die "extstore runs on macOS only"
+
+    if [ -n "$uninstall" ]; then
+        if agent_loaded; then
+            die "the extstore LaunchAgent is loaded: run 'extstore agent uninstall' first (and 'extstore remove NAME' for each mount you want back as a plain folder)"
+        fi
+        [ -e "$bin" ] || die "$bin is not installed"
+        rm -f "$bin" || die "cannot remove $bin"
+        say "Removed $bin"
+        say "Your config and data are in ~/Library/Application Support/extstore; delete that folder to remove them."
+        return 0
+    fi
+
+    command -v curl >/dev/null 2>&1 || die "curl is needed"
+
+    if [ -z "$version" ]; then
+        # /releases/latest redirects to /releases/tag/vX.Y.Z
+        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") ||
+            die "cannot find the latest release"
+        tag=${tag##*/}
+        case $tag in
+        v[0-9]*) version=${tag#v} ;;
+        *) die "cannot find the latest release (got '$tag')" ;;
+        esac
+    fi
+
+    name="extstore-$version-macos-universal"
+    base="https://github.com/$repo/releases/download/v$version"
+
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/extstore-install.XXXXXX") || die "cannot create a temporary directory"
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    say "Downloading extstore $version"
+    curl -fsSL -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || die "cannot download $base/$name.tar.gz"
+    curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$base/$name.tar.gz.sha256" || die "cannot download the checksum"
+    (cd "$tmp" && shasum -a 256 -c "$name.tar.gz.sha256" >/dev/null 2>&1) || die "checksum mismatch for $name.tar.gz"
+    tar -xzf "$tmp/$name.tar.gz" -C "$tmp" || die "cannot unpack $name.tar.gz"
+
+    mkdir -p "$prefix/bin" || die "cannot create $prefix/bin"
+    cp "$tmp/$name/extstore" "$bin.new" && chmod 755 "$bin.new" && mv -f "$bin.new" "$bin" ||
+        die "cannot install $bin"
+    say "Installed $bin ($("$bin" --version 2>/dev/null))"
+
+    if [ ! -e /usr/local/lib/libfuse3.4.dylib ]; then
+        say ""
+        say "macFUSE 5.x is not installed; extstore needs it to mount. Get it from https://macfuse.github.io/"
+    fi
+    case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) say ""; say "Add $prefix/bin to your PATH." ;;
+    esac
+    say ""
+    if agent_loaded; then
+        say "The LaunchAgent is running: 'extstore agent restart' switches it to this binary."
+    else
+        say "Next, for example:"
+        say "  extstore setup --external /Volumes/External/cache --max-local 20G ~/.cache"
+    fi
+}
+
+# the whole script is read before anything runs, so a download cut short does nothing
+main "$@"
