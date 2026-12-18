@@ -17,6 +17,10 @@
 //!   is renamed into place or removed. If the drive vanishes mid-copy (or
 //!   extstore is killed), the leftover temp file is removed from the drive
 //!   before the next entry is applied.
+//! * The worker runs in the Darwin background band (`darwin::set_thread_background`):
+//!   lowest CPU priority and throttled disk I/O, so copies give way to
+//!   whatever the user is doing. While a drain is waiting on it (`stop`,
+//!   `remove`) it runs at normal priority, from the next entry on.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
@@ -299,12 +303,22 @@ impl ExtStore {
         }
     }
 
+    /// Mark a journal entry applied. Under the journal lock that every change
+    /// through the mount takes, so not at background priority.
+    fn journal_done(&self, id: u64) {
+        let _fg = darwin::Foreground::new();
+        if let Some(j) = &self.journal {
+            j.done(id);
+        }
+    }
+
     /// Worker loop; never returns.
     pub fn run_writeback(&'static self) {
         let (Some(journal), Some(ext)) = (self.journal.as_ref(), self.external.as_ref()) else { return };
         let mut attempts: (u64, u32) = (0, 0);
         // The entry a full drive is holding up, so the warning is logged once.
         let mut full_on: Option<u64> = None;
+        let mut background = false;
         loop {
             let Some((id, op)) = journal.next(DEBOUNCE, Duration::from_secs(1)) else { continue };
             if !ext.is_present() {
@@ -322,6 +336,15 @@ impl ExtStore {
                 self.writing_back.store(false, Ordering::Release);
                 continue;
             }
+            let want = self.writeback_urgent.load(Ordering::Acquire) == 0;
+            if want != background {
+                if darwin::set_thread_background(want) {
+                    log::debug!("write-back now at {} priority", if want { "background" } else { "normal" });
+                } else {
+                    log::warn!("setting write-back priority: {}", std::io::Error::last_os_error());
+                }
+                background = want;
+            }
             self.clean_stale_temp();
             log::debug!(target: "progress", "applying {op:?}");
             let result = self.apply(&op);
@@ -332,7 +355,7 @@ impl ExtStore {
                         log::info!("the drive has room again; writing back resumed");
                     }
                     log::debug!("wrote back {op:?}");
-                    journal.done(id);
+                    self.journal_done(id);
                     attempts = (0, 0);
                     // Everything is on the drive: a good moment to check the
                     // size limit.
@@ -362,7 +385,7 @@ impl ExtStore {
                     attempts.1 += 1;
                     if attempts.1 >= MAX_ATTEMPTS {
                         log::warn!("giving up on {op:?} after {MAX_ATTEMPTS} attempts: {why}");
-                        journal.done(id);
+                        self.journal_done(id);
                         attempts = (0, 0);
                     } else {
                         log::debug!("retrying {op:?}: {why}");

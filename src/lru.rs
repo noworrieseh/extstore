@@ -333,6 +333,9 @@ impl ExtStore {
         cands.sort_by_key(|c| c.recency);
         let (mut evicted, mut freed, mut healed) = (0u64, 0u64, 0u64);
         let t0 = Instant::now();
+        // Each check-and-unlink holds the open-file lock that every open
+        // through the mount takes: not at background priority.
+        let _fg = crate::darwin::Foreground::new();
 
         for c in &cands {
             if total <= target {

@@ -593,7 +593,11 @@ impl ExtStore {
         let mut retry_at: Option<Instant> = None;
         let mut todo: Vec<Vec<u8>> = Vec::new();
         loop {
-            self.sync_pins();
+            {
+                // A reload holds the pins lock that lookups take.
+                let _fg = crate::darwin::Foreground::new();
+                self.sync_pins();
+            }
             todo.extend(self.pins.wait(Duration::from_secs(1)));
             let present = ext.is_present();
             if present && !was_present {

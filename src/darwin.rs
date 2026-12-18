@@ -22,6 +22,49 @@ pub const XATTR_NOSECURITY: c_int = 0x0008;
 pub const RENAME_SWAP: libc::c_uint = 0x0000_0002;
 pub const RENAME_EXCL: libc::c_uint = 0x0000_0004;
 
+/// Put the calling thread in the Darwin background band, or take it out.
+/// In it the thread gets the lowest CPU priority (on Apple silicon, the
+/// efficiency cores), and its disk I/O is throttled whenever other I/O
+/// wants the same disk: what Time Machine and Spotlight run at.
+/// See setpriority(2), `PRIO_DARWIN_THREAD`.
+pub fn set_thread_background(on: bool) -> bool {
+    let prio = if on { libc::PRIO_DARWIN_BG } else { 0 };
+    let ok = unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, prio) == 0 };
+    if ok {
+        BACKGROUND.set(on);
+    }
+    ok
+}
+
+thread_local! {
+    /// This thread is in the background band (as set by `set_thread_background`).
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, the calling thread is out of the background band; it goes
+/// back in on drop if it was in. For a background thread's work done under
+/// a lock that mount operations also take: throttled I/O there would hold
+/// them up too.
+pub struct Foreground(bool);
+
+impl Foreground {
+    pub fn new() -> Foreground {
+        let was = BACKGROUND.get();
+        if was {
+            set_thread_background(false);
+        }
+        Foreground(was)
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        if self.0 {
+            set_thread_background(true);
+        }
+    }
+}
+
 /// COPYFILE_ACL | COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_DATA
 pub const COPYFILE_ALL: u32 = 0xF;
 
@@ -117,4 +160,39 @@ unsafe extern "C" {
     pub fn lchflags(path: *const c_char, flags: libc::c_uint) -> c_int;
 
     pub fn renamex_np(from: *const c_char, to: *const c_char, flags: libc::c_uint) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the kernel says about the calling thread: in the background band?
+    fn kernel_says_background() -> bool {
+        unsafe { libc::getpriority(libc::PRIO_DARWIN_THREAD, 0) != 0 }
+    }
+
+    #[test]
+    fn background_band_and_foreground_guard() {
+        std::thread::spawn(|| {
+            assert!(!kernel_says_background());
+            assert!(set_thread_background(true));
+            assert!(kernel_says_background());
+            {
+                let _fg = Foreground::new();
+                assert!(!kernel_says_background(), "out of the band while the guard lives");
+                {
+                    let _inner = Foreground::new();
+                    assert!(!kernel_says_background());
+                }
+                assert!(!kernel_says_background(), "an inner guard leaves it as it found it");
+            }
+            assert!(kernel_says_background(), "back in the band after the guard");
+            assert!(set_thread_background(false));
+            let _fg = Foreground::new();
+            drop(_fg);
+            assert!(!kernel_says_background(), "a guard on a normal thread changes nothing");
+        })
+        .join()
+        .unwrap();
+    }
 }

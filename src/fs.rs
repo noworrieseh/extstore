@@ -47,6 +47,9 @@ pub struct ExtStore {
     pub(crate) writeback_hold: Mutex<Option<std::time::Instant>>,
     /// A write-back entry is being applied to the drive right now.
     pub(crate) writing_back: std::sync::atomic::AtomicBool,
+    /// Someone is waiting for write-back to finish (a drain before `stop`
+    /// or `remove`): it runs at normal priority, not in the background.
+    pub(crate) writeback_urgent: std::sync::atomic::AtomicU32,
 }
 
 static FS: OnceLock<ExtStore> = OnceLock::new();
@@ -116,6 +119,7 @@ impl ExtStore {
             external_seen: Mutex::new(HashSet::new()),
             writeback_hold: Mutex::new(None),
             writing_back: std::sync::atomic::AtomicBool::new(false),
+            writeback_urgent: std::sync::atomic::AtomicU32::new(0),
         })
     }
 

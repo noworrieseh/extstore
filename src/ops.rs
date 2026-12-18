@@ -160,6 +160,7 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
     std::thread::Builder::new()
         .name("extstore-usage".into())
         .spawn(|| {
+            in_background();
             let fs = fs::get();
             fs.usage.run(fs.local_root())
         })
@@ -174,21 +175,38 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
             .expect("spawning write-back worker");
         std::thread::Builder::new()
             .name("extstore-pins".into())
-            .spawn(|| fs::get().run_pinner())
+            .spawn(|| {
+                in_background();
+                fs::get().run_pinner()
+            })
             .expect("spawning pinner");
         if fs.cache.limit().is_some() {
             std::thread::Builder::new()
                 .name("extstore-evict".into())
-                .spawn(|| fs::get().run_evictor())
+                .spawn(|| {
+                    in_background();
+                    fs::get().run_evictor()
+                })
                 .expect("spawning evictor");
             std::thread::Builder::new()
                 .name("extstore-promote".into())
-                .spawn(|| fs::get().run_promoter())
+                .spawn(|| {
+                    in_background();
+                    fs::get().run_promoter()
+                })
                 .expect("spawning promoter");
         }
     }
     crate::supervised::mounted();
     ptr::null_mut()
+}
+
+/// Put the calling thread (one of extstore's own: counting, pinning,
+/// evicting, promoting) in the background band, so it gives way to the user.
+fn in_background() {
+    if !darwin::set_thread_background(true) {
+        log::warn!("running {:?} at low priority: {}", std::thread::current().name(), std::io::Error::last_os_error());
+    }
 }
 
 unsafe extern "C" fn op_destroy(_private: *mut c_void) {

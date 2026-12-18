@@ -301,6 +301,15 @@ fn drain() -> FromChild {
         return FromChild::Drained; // no drive configured: nothing to apply
     };
     log::info!("draining {} pending change(s) to the drive", journal.len());
+    // Someone is waiting: write-back leaves the background band meanwhile.
+    struct Urgent;
+    impl Drop for Urgent {
+        fn drop(&mut self) {
+            fs::get().writeback_urgent.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    fs.writeback_urgent.fetch_add(1, Ordering::AcqRel);
+    let _urgent = Urgent;
     loop {
         if !ext.is_present() {
             log::info!("cannot drain: the drive is not connected");
