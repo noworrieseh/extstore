@@ -629,6 +629,8 @@ unsafe extern "C" fn op_readdir(
     wrap(|| unsafe {
         let filler = filler.ok_or(libc::EIO)?;
         let d = Handle::dir(fi).ok_or(libc::EBADF)?;
+        // macFUSE does not ask for "plus" listings today, so this branch
+        // is untested; it is kept for a macFUSE that does.
         let plus = flags & fuse_readdir_flags_FUSE_READDIR_PLUS != 0;
         let start = offset.max(0) as usize;
 

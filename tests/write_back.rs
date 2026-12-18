@@ -374,3 +374,59 @@ fn drive_vanishing_mid_copy_leaves_nothing_behind() {
     assert_eq!(temp_leftovers(&fx.ext()), Vec::<std::path::PathBuf>::new(), "no temp files left on the drive");
     assert!(fx.stop());
 }
+
+#[test]
+fn a_copy_cut_off_by_a_crash_leaves_nothing_behind() {
+    let Some(mut fx) = Fixture::new("wb-crash-midcopy") else { return };
+    // Hold the copy on the drive under its temp name, then kill the mount.
+    fx.start_env(&[], &[("EXTSTORE_TEST_WRITEBACK_PAUSE_MS", std::path::Path::new("60000"))]);
+    let data = content(3, 1 << 20);
+    fs::write(fx.mnt.join("big"), &data).unwrap();
+    fx.wait_log("applying push /big");
+    assert!(wait_for(WRITEBACK, || !temp_leftovers(&fx.ext()).is_empty()), "copy under way");
+    fx.kill9();
+    assert!(!temp_leftovers(&fx.ext()).is_empty(), "the cut-off copy is still on the drive");
+    assert!(fx.ext().join("big").metadata().is_err(), "never put in place");
+
+    // The next start removes the temp file and copies the file again.
+    fx.start();
+    fx.wait_log("left on the drive by an interrupted copy");
+    fx.wait_drained();
+    assert_eq!(try_read(fx.ext().join("big")).as_deref(), Some(&data[..]));
+    assert_eq!(temp_leftovers(&fx.ext()), Vec::<std::path::PathBuf>::new());
+    assert!(fx.stop());
+}
+
+#[test]
+fn a_full_drive_keeps_the_change_until_there_is_room() {
+    let Some(mut fx) = Fixture::new("wb-drive-full") else { return };
+    fx.start_env(&[], &[("EXTSTORE_TEST_FULL_WAIT_MS", std::path::Path::new("1000"))]);
+    // Fill the drive (a 256 MB image) to the last block.
+    let filler = fx.ext().join("filler");
+    {
+        let mut f = fs::File::create(&filler).unwrap();
+        let chunk = vec![0x5au8; 4 << 20];
+        while f.write_all(&chunk).is_ok() {}
+        let small = vec![0x5au8; 4096];
+        while f.write_all(&small).is_ok() {}
+    }
+    let data = content(4, 2 << 20);
+    fs::write(fx.mnt.join("later"), &data).unwrap();
+    fx.wait_log("the drive is full; push /later and 0 change(s) after it wait until there is room");
+    assert_eq!(fs::read(fx.mnt.join("later")).unwrap(), data, "readable from the internal copy meanwhile");
+
+    // Long enough for every retry to have failed.
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    fs::remove_file(&filler).unwrap();
+    assert!(
+        wait_for(std::time::Duration::from_secs(30), || try_read(fx.ext().join("later")).as_deref() == Some(&data[..])),
+        "written once there was room\n{}",
+        fx.log_text()
+    );
+    assert_eq!(temp_leftovers(&fx.ext()), Vec::<std::path::PathBuf>::new(), "no half copies left");
+    let log = fx.log_text();
+    assert!(!log.contains("giving up"), "never given up on\n{log}");
+    assert_eq!(log.matches("the drive is full").count(), 1, "warned once\n{log}");
+    assert!(log.contains("the drive has room again"), "{log}");
+    assert!(fx.stop());
+}

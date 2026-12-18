@@ -380,6 +380,8 @@ Mount points and the files under them:
     mounts, and an eject held until in-flight copies finish. *(done)*
 13. **Live limits**: `max_local` and the other limits changed without a
     restart. *(done)*
+14. **Test hardening**: CI runs the unit tests only, `make test` requires
+    the mount tests; copy-in, metadata and back-off tests.
 
 ## Known gaps
 
@@ -393,6 +395,9 @@ Mount points and the files under them:
   `ENXIO` meanwhile.
 * Adding or removing `max_local` (rather than changing its value) restarts
   the mount.
+* Creation dates set with `setattrlist(2)` (`SetFile -d`) do not reach
+  the file system: macFUSE's libfuse3 offers no extended-times
+  capability. SetFile reports success and nothing changes.
 
 * A mount run without the supervisor (or with `EXTSTORE_TEST_NO_DISKARB`)
   still polls its drive once a second, and an eject does not wait for a

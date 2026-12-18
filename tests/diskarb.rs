@@ -18,8 +18,18 @@ use common::{
 
 const LOG: &str = "info,progress=debug";
 
+/// DiskArbitration handles one request at a time for the whole machine: a
+/// test holding an eject for its deadline delays another test's attach.
+/// These tests take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn volume_changes_reach_the_mounts_at_once() {
+    let _serial = serial();
     let Some(fx) = Fixture::new("da-events") else { return };
     let d = Daemon::start(&fx, &mount_toml(&fx, "a", ""), LOG);
     wait_mounted(&d, &mnt(&fx, "a"));
@@ -60,6 +70,7 @@ fn temps_in(dir: &Path) -> Vec<String> {
 
 #[test]
 fn an_eject_waits_for_the_copy_in_progress() {
+    let _serial = serial();
     let Some(fx) = Fixture::new("da-eject") else { return };
     // The first copy to the drive is held under its temp name for 1.2 s.
     let d = Daemon::start_env(&fx, &mount_toml(&fx, "a", ""), LOG, &[("EXTSTORE_TEST_WRITEBACK_PAUSE_MS", "1200")]);
@@ -87,4 +98,31 @@ fn an_eject_waits_for_the_copy_in_progress() {
     assert!(hdi_force_detach(&inspect));
     assert_eq!(copied.len(), data.len(), "the file reached the drive whole");
     assert!(temps.is_empty(), "no temp file left on the drive: {temps:?}");
+}
+
+#[test]
+fn an_eject_goes_ahead_when_a_mount_does_not_answer() {
+    let _serial = serial();
+    let Some(fx) = Fixture::new("da-eject-timeout") else { return };
+    let d = Daemon::start(&fx, &mount_toml(&fx, "a", ""), LOG);
+    let a = mnt(&fx, "a");
+    wait_mounted(&d, &a);
+    d.wait_count("'a': drive connected", 1);
+
+    // A mount that cannot answer (stopped): the supervisor approves the
+    // eject once its deadline passes, rather than holding it forever.
+    let pid = d.pid_of("a");
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    let t0 = Instant::now();
+    let detached = fx.detach();
+    let took = t0.elapsed();
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    assert!(detached, "the eject went ahead");
+    d.wait_count("did not answer in time; the eject goes ahead", 1);
+    assert!(took < Duration::from_secs(15), "approved after the deadline, not held: {took:?}");
+
+    // Once running again, the mount learns the drive is gone and serves on.
+    d.wait_count("'a': drive not available", 1);
+    write(a.join("after.txt"), "x");
+    assert_eq!(fs::read_to_string(a.join("after.txt")).unwrap(), "x");
 }

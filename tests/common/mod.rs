@@ -15,7 +15,9 @@
 //! Nothing outside the project directory is touched. Everything is unmounted
 //! and removed when the fixture is dropped (set `EXTSTORE_KEEP=1` to keep
 //! the directory). Tests skip themselves when macFUSE is not installed or
-//! `EXTSTORE_SKIP_MOUNT_TESTS` is set.
+//! `EXTSTORE_SKIP_MOUNT_TESTS` is set; a skipped test is reported as passed.
+//! With `EXTSTORE_REQUIRE_MOUNT_TESTS=1` (as `make test` sets), a missing
+//! macFUSE fails the test instead.
 
 #![allow(dead_code)]
 
@@ -140,13 +142,19 @@ fn skip_reason() -> Option<&'static str> {
     if std::env::var_os("EXTSTORE_SKIP_MOUNT_TESTS").is_some() {
         return Some("EXTSTORE_SKIP_MOUNT_TESTS is set");
     }
-    if !Path::new("/Library/Filesystems/macfuse.fs").exists() {
-        return Some("macFUSE is not installed");
+    let missing = if !Path::new("/Library/Filesystems/macfuse.fs").exists() {
+        "macFUSE is not installed"
+    } else if !Path::new("/usr/bin/hdiutil").exists() {
+        "hdiutil not found"
+    } else {
+        return None;
+    };
+    // A skipped test is reported as passed, so `make test` asks for every
+    // mount test to run: a machine that cannot run them fails loudly.
+    if std::env::var("EXTSTORE_REQUIRE_MOUNT_TESTS").is_ok_and(|v| v == "1") {
+        panic!("EXTSTORE_REQUIRE_MOUNT_TESTS=1 but mount tests cannot run: {missing}");
     }
-    if !Path::new("/usr/bin/hdiutil").exists() {
-        return Some("hdiutil not found");
-    }
-    None
+    Some(missing)
 }
 
 /// Poll `f` until it returns true or `timeout` passes.

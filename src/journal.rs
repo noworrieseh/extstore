@@ -293,16 +293,6 @@ impl Journal {
         rel.iter().enumerate().skip(1).any(|(i, &c)| c == b'/' && g.hidden.contains_key(&rel[..i]))
     }
 
-    /// True if `rel` (or something below it) has changes not yet on the drive.
-    #[allow(dead_code)] // eviction (milestone 4)
-    pub fn is_dirty(&self, rel: &[u8]) -> bool {
-        let g = self.inner.lock().unwrap();
-        g.queue.iter().any(|e| match &e.op {
-            Op::Push(p) | Op::Remove(p) => under(p, rel),
-            Op::Rename(a, b) => under(a, rel) || under(b, rel),
-        })
-    }
-
     /// True if a push for `rel` or something below it is queued or being
     /// applied right now.
     pub fn push_pending_under(&self, rel: &[u8]) -> bool {
@@ -431,7 +421,6 @@ mod tests {
         let j = Journal::open(&p).unwrap();
         assert_eq!(j.len(), 2);
         assert!(j.is_hidden(b"/gone") && j.is_hidden(b"/gone/x") && !j.is_hidden(b"/gonex"));
-        assert!(j.is_dirty(b"/new") && j.is_dirty(b"/"));
         drain(&j);
         assert!(!j.is_hidden(b"/gone"));
         let _ = std::fs::remove_file(&p);

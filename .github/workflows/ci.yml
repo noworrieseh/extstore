@@ -16,8 +16,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # GitHub's macOS runners cannot load the macFUSE kernel extension or enable
-  # its FSKit extension, so tests that mount skip themselves; they still
-  # compile. Run the full suite locally with `make test`.
+  # its FSKit extension, so CI runs only the unit tests. The mount tests are
+  # still compiled (clippy --all-targets, build --all-targets) but not run:
+  # a skipped test reports as passed, so running them here would only make
+  # the result look broader than it is. Run the full suite with `make test`.
   EXTSTORE_SKIP_MOUNT_TESTS: "1"
 
 jobs:
@@ -48,5 +50,5 @@ jobs:
       - name: Build
         run: cargo build --locked --all-targets
 
-      - name: Test
-        run: cargo test --locked --no-fail-fast
+      - name: Unit tests
+        run: cargo test --locked --no-fail-fast --bins

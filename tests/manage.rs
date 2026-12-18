@@ -237,6 +237,38 @@ fn remove_refuses_and_changes_nothing() {
 }
 
 #[test]
+fn remove_refuses_changes_not_on_the_drive_while_stopped() {
+    let Some(fx) = Fixture::new("manage-pending") else { return };
+    let d = Daemon::start(&fx, &mount_toml(&fx, "a", ""), "info");
+    let a = mnt(&fx, "a");
+    wait_mounted(&d, &a);
+    d.wait_count("'a': drive connected", 1);
+
+    // A change made while the drive is away stays in the journal, and the
+    // mount is stopped before it could write it.
+    unplug(&fx, &d, "a");
+    write(a.join("offline.txt"), "offline\n");
+    ok(fx.cli(&["stop", "a"]));
+    wait_unmounted(&d, &a);
+    assert!(fs::metadata(fx.root.join("a/state/journal.log")).unwrap().len() > 0, "journal has the change");
+    assert!(fx.attach(&fx.image), "attach");
+
+    let before = config_text(&fx);
+    let out = err(fx.cli(&["remove", "a"]));
+    assert!(out.contains("not on the drive yet and 'a' is not running"), "{out}");
+    assert_eq!(config_text(&fx), before, "config unchanged");
+    assert_eq!(read(fx.root.join("a/local/offline.txt")), "offline\n", "data where it was");
+    assert!(!fx.drive.join("a/offline.txt").exists());
+
+    // Started again, it writes the change; then the remove goes through.
+    ok(fx.cli(&["start", "a"]));
+    wait_mounted(&d, &a);
+    drained(&fx, "a");
+    ok(fx.cli(&["remove", "a"]));
+    assert_eq!(read(a.join("offline.txt")), "offline\n");
+}
+
+#[test]
 fn remove_keep_data_and_delete_external() {
     let Some(fx) = Fixture::new("manage-keep") else { return };
     let d = Daemon::start(&fx, &(mount_toml(&fx, "a", "") + &mount_toml(&fx, "b", "")), "info");

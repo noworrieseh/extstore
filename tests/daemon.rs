@@ -200,3 +200,24 @@ fn bad_config_exits_78() {
     assert_eq!(out.status.code(), Some(78));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown key `max_locl`"));
 }
+
+#[test]
+fn mount_point_in_use_is_retried_with_back_off() {
+    let Some(mut fx) = Fixture::new("daemon-exit75") else { return };
+    let cfg = mount_toml(&fx, "a", "");
+    // Something else is already mounted there: a's child exits 75.
+    let mp = mnt(&fx, "a");
+    let log = fx.root.join("other.log");
+    let (local, state) = (fx.local.clone(), fx.state.clone());
+    fx.start_at(&mp, &["--local", local.to_str().unwrap(), "--state", state.to_str().unwrap()], &[], &log);
+    let d = Daemon::start(&fx, &cfg, "info");
+    d.wait_count("'a' cannot start yet; retrying in 1s", 1);
+    d.wait_count("'a' cannot start yet; retrying in 2s", 1);
+    assert_eq!(d.count("'a' failed"), 0, "not a crash loop: {}", d.log());
+    assert_eq!(d.count("'a' is mounted at"), 0);
+
+    // Once the mount point is free, the next retry mounts it.
+    assert!(fx.stop());
+    d.wait_count("'a' is mounted at", 1);
+    wait_mounted(&d, &mp);
+}

@@ -140,9 +140,11 @@ fn copy_missing(src: &Path, dst: &Path, t: &mut Totals, fail_after: Option<u64>)
         if fail_after.is_some_and(|n| t.copied >= n) {
             return Err(io::Error::other("stopped by EXTSTORE_TEST_RESTORE_FAIL_AFTER"));
         }
+        // A short temp name: one built from the file's own name would not
+        // fit for names near the 255-byte limit. Leftovers are found by the
+        // prefix (`fix_tree`).
         let mut tmp_name = RESTORE_PREFIX.to_vec();
-        tmp_name.extend_from_slice(format!("{}.", std::process::id()).as_bytes());
-        tmp_name.extend_from_slice(name.as_bytes());
+        tmp_name.extend_from_slice(format!("{}.{}", std::process::id(), t.copied).as_bytes());
         let tmp = dst.join(OsStr::from_bytes(&tmp_name));
         let (cs, ct) = (cpath(&s)?, cpath(&tmp)?);
         let r = unsafe {
@@ -302,6 +304,49 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// The mount point already holds entries (written there while a remove
+    /// was interrupted): folders merge, the internal copy wins clashes, and
+    /// leftover copy-in temp files inside folders are dropped.
+    #[test]
+    fn merges_into_what_the_mount_point_already_holds() {
+        let d = dir("restore-merge");
+        let (mp, local) = (d.join("mp"), d.join("local"));
+        put(&mp.join("dir/already.txt"), "already\n");
+        put(&mp.join("dir/clash.txt"), "OLD\n");
+        put(&mp.join("was-a-dir/inside.txt"), "gone\n");
+        put(&local.join("dir/clash.txt"), "local\n");
+        put(&local.join("dir/sub/new.txt"), "new\n");
+        put(&local.join("dir/.extstore-copyup.1.2"), "temp\n");
+        put(&local.join("was-a-dir"), "now a file\n");
+
+        restore(&mp, &local, None).unwrap();
+        let r = |p: &str| std::fs::read_to_string(mp.join(p)).unwrap();
+        assert_eq!(r("dir/already.txt"), "already\n", "kept");
+        assert_eq!(r("dir/clash.txt"), "local\n", "the internal copy wins");
+        assert_eq!(r("dir/sub/new.txt"), "new\n", "merged in");
+        assert!(!mp.join("dir/.extstore-copyup.1.2").exists(), "temp file dropped");
+        assert_eq!(r("was-a-dir"), "now a file\n", "a file replaces a folder");
+        assert_eq!(std::fs::read_dir(&local).unwrap().count(), 0, "internal copy emptied");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A drive-only file whose name is at the 255-byte limit is copied back
+    /// like any other (its temp name must fit too).
+    #[test]
+    fn copies_back_names_at_the_length_limit() {
+        let d = dir("restore-long");
+        let (mp, local, ext) = (d.join("mp"), d.join("local"), d.join("ext"));
+        std::fs::create_dir_all(&mp).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let long = "n".repeat(251) + ".txt";
+        put(&ext.join(&long), "long\n");
+        put(&ext.join("sub").join(&long), "deeper\n");
+        restore(&mp, &local, Some(&ext)).unwrap();
+        assert_eq!(std::fs::read_to_string(mp.join(&long)).unwrap(), "long\n");
+        assert_eq!(std::fs::read_to_string(mp.join("sub").join(&long)).unwrap(), "deeper\n");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Same volume for all three (the drive is just another folder here).

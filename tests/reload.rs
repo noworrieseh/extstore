@@ -212,3 +212,47 @@ fn a_lower_limit_applies_without_a_restart() {
     // Evicted files are still there, from the drive.
     assert_eq!(fs::read_to_string(a.join("f0.bin")).unwrap().len(), 1 << 20);
 }
+
+#[test]
+fn the_other_limits_apply_without_a_restart() {
+    let Some(fx) = Fixture::new("reload-limits") else { return };
+    let entry = |extra: &str| mount_toml(&fx, "a", &format!("max_local = \"20M\"\n{extra}"));
+    fs::create_dir_all(fx.drive.join("a/keep")).unwrap();
+    write(fx.drive.join("a/drv.bin"), &"d".repeat(100_000));
+    write(fx.drive.join("a/keep/k.bin"), &"k".repeat(100_000));
+    let d = Daemon::start(&fx, &entry("promote_after = 0"), "info");
+    let a = mnt(&fx, "a");
+    wait_mounted(&d, &a);
+    d.wait_count("'a' is mounted at", 1);
+    let a1 = d.pid_of("a");
+    let local = fx.root.join("a/local");
+
+    // promote_after = 0: no promotion however often a file is read.
+    for _ in 0..3 {
+        fs::read(a.join("drv.bin")).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!local.join("drv.bin").exists(), "not promoted with promote_after = 0");
+
+    // Promotion after one open, and a min_free no disk can meet.
+    set_config(&fx, &entry("promote_after = 1\nmin_free = \"100T\"\nevict_interval = 2"));
+    d.wait_count("'a': limits changed; applied without a restart", 1);
+    let log = || common::child_log(&fx, "a");
+    assert!(wait_for(Duration::from_secs(10), || log().contains("check every 2s, promote after 1 opens")), "{}", log());
+    let info = fs::read_to_string(fx.root.join("a/state/mount-info")).unwrap();
+    assert!(info.contains(&format!("min-free={}", 100u64 << 40)), "{info}");
+
+    fs::read(a.join("drv.bin")).unwrap();
+    assert!(wait_for(Duration::from_secs(10), || local.join("drv.bin").exists()), "promoted after one open");
+
+    // The new min_free holds pinned files back.
+    let o = fx.cli(&["pin", a.join("keep").to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        wait_for(Duration::from_secs(10), || log().contains("pinned files are waiting")),
+        "held back by min_free:\n{}",
+        log()
+    );
+    assert!(!local.join("keep/k.bin").exists());
+    assert_eq!(d.pid_of("a"), a1, "never restarted");
+}

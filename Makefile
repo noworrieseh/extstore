@@ -53,15 +53,17 @@ universal:
 		target/x86_64-apple-darwin/release/extstore
 	lipo -info target/universal/extstore
 
+# Mount tests skip themselves (and pass) where macFUSE is missing; here they
+# must run, so a machine that cannot run them fails instead.
 test:
-	$(CARGO) test
+	EXTSTORE_REQUIRE_MOUNT_TESTS=1 $(CARGO) test
 
 test-unit:
 	EXTSTORE_SKIP_MOUNT_TESTS=1 $(CARGO) test --bins
 
 # One integration suite: tests/NAME.rs.
 test-%:
-	$(CARGO) test --test $*
+	EXTSTORE_REQUIRE_MOUNT_TESTS=1 $(CARGO) test --test $*
 
 lint:
 	$(CARGO) clippy --all-targets

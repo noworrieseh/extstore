@@ -30,12 +30,24 @@ use crate::union::{COPYUP_PREFIX, lstat, parent};
 /// of changes to the same file coalesce into one copy.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 const MAX_ATTEMPTS: u32 = 5;
+const FULL_WAIT: Duration = Duration::from_secs(10);
 
 enum Fail {
     /// The drive went away; keep the entry for later.
     DriveGone,
     /// Try again shortly.
     Retry(String),
+    /// The drive is full (or over quota): keep the entry, in order, until
+    /// there is room. Never given up on, unlike `Retry`.
+    Full(String),
+}
+
+/// How long to wait before trying again on a full drive.
+fn full_wait() -> Duration {
+    std::env::var("EXTSTORE_TEST_FULL_WAIT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(FULL_WAIT, Duration::from_millis)
 }
 
 fn errno() -> c_int {
@@ -129,7 +141,11 @@ impl ExtStore {
     /// usable, say so; otherwise it is a retryable failure.
     fn classify(&self, what: &str, e: c_int) -> Fail {
         let present = self.external.as_ref().is_some_and(|x| x.refresh());
-        if present { Fail::Retry(format!("{what}: {}", errstr(e))) } else { Fail::DriveGone }
+        match e {
+            _ if !present => Fail::DriveGone,
+            libc::ENOSPC | libc::EDQUOT => Fail::Full(format!("{what}: {}", errstr(e))),
+            _ => Fail::Retry(format!("{what}: {}", errstr(e))),
+        }
     }
 
     /// Ancestors of `rel` on the drive as directories, replacing anything
@@ -284,6 +300,8 @@ impl ExtStore {
     pub fn run_writeback(&'static self) {
         let (Some(journal), Some(ext)) = (self.journal.as_ref(), self.external.as_ref()) else { return };
         let mut attempts: (u64, u32) = (0, 0);
+        // The entry a full drive is holding up, so the warning is logged once.
+        let mut full_on: Option<u64> = None;
         loop {
             let Some((id, op)) = journal.next(DEBOUNCE, Duration::from_secs(1)) else { continue };
             if !ext.is_present() {
@@ -307,6 +325,9 @@ impl ExtStore {
             self.writing_back.store(false, Ordering::Release);
             match result {
                 Ok(()) => {
+                    if full_on.take().is_some() {
+                        log::info!("the drive has room again; writing back resumed");
+                    }
                     log::debug!("wrote back {op:?}");
                     journal.done(id);
                     attempts = (0, 0);
@@ -320,6 +341,16 @@ impl ExtStore {
                     log::debug!(target: "progress", "drive gone while applying {op:?}");
                     log::debug!("drive gone while applying {op:?}; will retry when it is back");
                     std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(Fail::Full(why)) => {
+                    if full_on != Some(id) {
+                        log::warn!(
+                            "the drive is full; {op:?} and {} change(s) after it wait until there is room ({why})",
+                            journal.len().saturating_sub(1)
+                        );
+                        full_on = Some(id);
+                    }
+                    std::thread::sleep(full_wait());
                 }
                 Err(Fail::Retry(why)) => {
                     if attempts.0 != id {

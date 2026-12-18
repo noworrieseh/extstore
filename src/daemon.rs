@@ -697,29 +697,7 @@ impl Supervisor {
     /// Restart a crashed child with back-off, or give up on a crash loop.
     fn after_crash(&mut self, i: usize, ran: Duration) {
         let k = &mut self.kids[i];
-        let now = Instant::now();
-        let policy = k.conf.policy.clone();
-        if ran >= BACKOFF_RESET {
-            k.backoff = Duration::from_secs(1);
-        }
-        k.crashes.push_back(now);
-        while k.crashes.front().is_some_and(|t| now.duration_since(*t) > policy.crash_loop_window) {
-            k.crashes.pop_front();
-        }
-        if k.crashes.len() as u32 >= policy.crash_loop_limit {
-            let why = format!(
-                "crashed {} times within {}s (crash_loop_limit {})",
-                k.crashes.len(),
-                policy.crash_loop_window.as_secs(),
-                policy.crash_loop_limit
-            );
-            log::error!("'{}' failed: {why}; not restarting it", k.conf.name);
-            k.state = State::Failed(why);
-            return;
-        }
-        let d = next_backoff(k);
-        log::warn!("'{}' crashed; restarting in {}s", k.conf.name, d.as_secs());
-        k.state = State::Waiting(now + d);
+        k.state = crashed(k, ran, Instant::now());
     }
 
     fn resolve_start_failure(&mut self, i: usize, why: &str) {
@@ -1371,6 +1349,33 @@ fn status_of(k: &Kid) -> MountStatus {
     }
 }
 
+/// What a child that crashed at `now`, after running for `ran`, does next:
+/// start again after its back-off, or `Failed` once `crash_loop_limit`
+/// crashes fall within `crash_loop_window`.
+fn crashed(k: &mut Kid, ran: Duration, now: Instant) -> State {
+    let policy = k.conf.policy.clone();
+    if ran >= BACKOFF_RESET {
+        k.backoff = Duration::from_secs(1);
+    }
+    k.crashes.push_back(now);
+    while k.crashes.front().is_some_and(|t| now.duration_since(*t) > policy.crash_loop_window) {
+        k.crashes.pop_front();
+    }
+    if k.crashes.len() as u32 >= policy.crash_loop_limit {
+        let why = format!(
+            "crashed {} times within {}s (crash_loop_limit {})",
+            k.crashes.len(),
+            policy.crash_loop_window.as_secs(),
+            policy.crash_loop_limit
+        );
+        log::error!("'{}' failed: {why}; not restarting it", k.conf.name);
+        return State::Failed(why);
+    }
+    let d = next_backoff(k);
+    log::warn!("'{}' crashed; restarting in {}s", k.conf.name, d.as_secs());
+    State::Waiting(now + d)
+}
+
 fn next_backoff(k: &mut Kid) -> Duration {
     let d = k.backoff;
     k.backoff = (k.backoff * 2).min(k.conf.policy.backoff_max);
@@ -1420,5 +1425,73 @@ mod tests {
             assert!(needs_restart(&base, &mount(restart)), "{restart:?}");
         }
         assert!(needs_restart(&mount(""), &base));
+    }
+
+    fn kid(extra: &str) -> Kid {
+        Kid::new(mount(extra), State::Running)
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// The restart time a `Waiting` state asks for, relative to `now`.
+    fn wait_of(s: &State, now: Instant) -> Duration {
+        match s {
+            State::Waiting(at) => at.duration_since(now),
+            other => panic!("expected Waiting, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn back_off_doubles_up_to_its_cap() {
+        let mut k = kid("restart_backoff_max = \"5s\"\ncrash_loop_limit = 100");
+        let got: Vec<u64> = (0..6).map(|_| next_backoff(&mut k).as_secs()).collect();
+        assert_eq!(got, [1, 2, 4, 5, 5, 5]);
+    }
+
+    #[test]
+    fn crashes_back_off_then_fail_at_the_limit() {
+        let mut k = kid("crash_loop_limit = 3\ncrash_loop_window = \"1m\"");
+        let t0 = Instant::now();
+        let s = crashed(&mut k, secs(1), t0);
+        assert_eq!(wait_of(&s, t0), secs(1));
+        let s = crashed(&mut k, secs(1), t0 + secs(2));
+        assert_eq!(wait_of(&s, t0 + secs(2)), secs(2), "doubled");
+        match crashed(&mut k, secs(1), t0 + secs(5)) {
+            State::Failed(why) => assert_eq!(why, "crashed 3 times within 60s (crash_loop_limit 3)"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crashes_older_than_the_window_do_not_count() {
+        let mut k = kid("crash_loop_limit = 2\ncrash_loop_window = \"10s\"");
+        let t0 = Instant::now();
+        crashed(&mut k, secs(1), t0);
+        // 11 s later the first crash has left the window: one in it, not two.
+        let s = crashed(&mut k, secs(1), t0 + secs(11));
+        assert!(matches!(s, State::Waiting(_)), "{s:?}");
+        assert_eq!(k.crashes.len(), 1);
+        // Exactly on the window's edge it still counts.
+        let s = crashed(&mut k, secs(1), t0 + secs(21));
+        assert!(matches!(s, State::Failed(_)), "{s:?}");
+    }
+
+    #[test]
+    fn a_long_run_starts_the_back_off_afresh() {
+        let mut k = kid("crash_loop_limit = 100\nrestart_backoff_max = \"1h\"");
+        let t0 = Instant::now();
+        for i in 0..4 {
+            crashed(&mut k, secs(1), t0 + secs(i));
+        }
+        assert_eq!(k.backoff, secs(16), "1, 2, 4, 8 used; 16 next");
+        // Just short of the reset: carries on doubling.
+        let s = crashed(&mut k, BACKOFF_RESET - secs(1), t0 + secs(10));
+        assert_eq!(wait_of(&s, t0 + secs(10)), secs(16));
+        // Up long enough: back to 1 s.
+        let s = crashed(&mut k, BACKOFF_RESET, t0 + secs(20));
+        assert_eq!(wait_of(&s, t0 + secs(20)), secs(1));
+        assert_eq!(k.backoff, secs(2));
     }
 }
