@@ -27,9 +27,7 @@ use crate::union::lstat;
 type R = Result<c_int, c_int>;
 
 fn errno() -> c_int {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
 /// Turn a libc return value into `R`.
@@ -62,11 +60,7 @@ fn wrap(f: impl FnOnce() -> R) -> c_int {
 
 /// Mount-relative path bytes from libfuse.
 unsafe fn rel<'a>(path: *const c_char) -> Result<&'a [u8], c_int> {
-    if path.is_null() {
-        Err(libc::EINVAL)
-    } else {
-        Ok(unsafe { CStr::from_ptr(path) }.to_bytes())
-    }
+    if path.is_null() { Err(libc::EINVAL) } else { Ok(unsafe { CStr::from_ptr(path) }.to_bytes()) }
 }
 
 fn cfs() -> &'static ExtStore {
@@ -74,17 +68,11 @@ fn cfs() -> &'static ExtStore {
 }
 
 fn ts(sec: i64, nsec: i64) -> timespec {
-    timespec {
-        tv_sec: sec as _,
-        tv_nsec: nsec as _,
-    }
+    timespec { tv_sec: sec as _, tv_nsec: nsec as _ }
 }
 
 fn libc_ts(t: &timespec) -> libc::timespec {
-    libc::timespec {
-        tv_sec: t.tv_sec as _,
-        tv_nsec: t.tv_nsec as _,
-    }
+    libc::timespec { tv_sec: t.tv_sec as _, tv_nsec: t.tv_nsec as _ }
 }
 
 fn stat_to_attr(st: &libc::stat, a: &mut fuse_darwin_attr) {
@@ -199,11 +187,7 @@ unsafe extern "C" fn op_destroy(_private: *mut c_void) {
 
 // ---------------------------------------------------------------- attributes
 
-unsafe extern "C" fn op_getattr(
-    path: *const c_char,
-    attr: *mut fuse_darwin_attr,
-    fi: *mut fuse_file_info,
-) -> c_int {
+unsafe extern "C" fn op_getattr(path: *const c_char, attr: *mut fuse_darwin_attr, fi: *mut fuse_file_info) -> c_int {
     wrap(|| unsafe {
         let st = match Handle::get(fi) {
             Some(Handle::File(f)) => {
@@ -502,9 +486,7 @@ unsafe extern "C" fn op_rmdir(path: *const c_char) -> c_int {
 fn remove_any(p: &CStr) -> Result<(), c_int> {
     match lstat(p)? {
         None => Ok(()),
-        Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => {
-            check(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ())
-        }
+        Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => check(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ()),
         Some(_) => check(unsafe { libc::unlink(p.as_ptr()) }).map(|_| ()),
     }
 }
@@ -515,9 +497,8 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
         let (from, to) = (rel(from)?, rel(to)?);
         // Apply to the drive directly only when it is present and neither
         // name has journal entries still pending; otherwise journal it.
-        let direct = fs.external.as_ref().is_some_and(|e| e.is_present())
-            && !fs.drive_hides(from)
-            && !fs.drive_hides(to);
+        let direct =
+            fs.external.as_ref().is_some_and(|e| e.is_present()) && !fs.drive_hides(from) && !fs.drive_hides(to);
         let journaled = fs.external.is_some() && !direct;
 
         let mut src_local = fs.local_stat(from)?;
@@ -526,7 +507,8 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
         let dst_ext = fs.external_stat(to);
 
         if flags & darwin::RENAME_SWAP != 0 {
-            let exists = |l: &Option<(CString, libc::stat)>, e: &Option<(CString, libc::stat)>| l.is_some() || e.is_some();
+            let exists =
+                |l: &Option<(CString, libc::stat)>, e: &Option<(CString, libc::stat)>| l.is_some() || e.is_some();
             if !exists(&src_local, &src_ext) || !exists(&dst_local, &dst_ext) {
                 return Err(libc::ENOENT);
             }
@@ -534,7 +516,8 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
             // names are then written back. A directory on the drive cannot
             // take part: its drive-only contents would have to move too.
             let is_dir = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFDIR;
-            if src_ext.as_ref().is_some_and(|(_, st)| is_dir(st)) || dst_ext.as_ref().is_some_and(|(_, st)| is_dir(st)) {
+            if src_ext.as_ref().is_some_and(|(_, st)| is_dir(st)) || dst_ext.as_ref().is_some_and(|(_, st)| is_dir(st))
+            {
                 return Err(libc::ENOTSUP);
             }
             // Files only on the drive are copied up first.
@@ -559,7 +542,8 @@ unsafe extern "C" fn op_rename(from: *const c_char, to: *const c_char, flags: c_
         }
         // POSIX: a directory may only replace an empty directory. Check the
         // merged view, since each tree alone may look empty.
-        let dst_is_dir = dst_local.as_ref().or(dst_ext.as_ref()).is_some_and(|(_, st)| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+        let dst_is_dir =
+            dst_local.as_ref().or(dst_ext.as_ref()).is_some_and(|(_, st)| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
         if dst_is_dir && fs.dir_has_entries(to)? {
             return Err(libc::ENOTEMPTY);
         }

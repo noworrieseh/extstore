@@ -15,7 +15,10 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::Duration;
 
-use common::{BIN, Daemon, Fixture, child_log, is_mounted, mnt, mount_toml, pid_alive, support, wait_for, wait_mounted, wait_unmounted, write};
+use common::{
+    BIN, Daemon, Fixture, child_log, is_mounted, mnt, mount_toml, pid_alive, support, wait_for, wait_mounted,
+    wait_unmounted, write,
+};
 
 #[test]
 fn two_mounts_run_and_stop_on_sigterm() {

@@ -70,7 +70,9 @@ pub enum MountState {
 pub fn mount_state(mp: &Path) -> MountState {
     match statfs_names(mp) {
         Ok((on, from)) if on == mp => match std::fs::read_dir(mp) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENXIO) | Some(libc::ENOTCONN) | Some(libc::EIO)) => MountState::Stale,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENXIO) | Some(libc::ENOTCONN) | Some(libc::EIO)) => {
+                MountState::Stale
+            }
             _ => MountState::Live(from),
         },
         Ok(_) => MountState::NotMounted,
@@ -82,11 +84,7 @@ pub fn mount_state(mp: &Path) -> MountState {
 /// Force-unmount a dead mount left by a crashed instance.
 pub fn clear_stale(mp: &Path) -> io::Result<()> {
     let c = CString::new(mp.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    if unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    if unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// File in the state directory recording which mount point the local tree

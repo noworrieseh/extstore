@@ -227,7 +227,8 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit").join(format!("{name}-{}", std::process::id()));
+        let d =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit").join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -295,10 +296,7 @@ mod tests {
         while std::fs::read_to_string(&p).unwrap().lines().count() < 3 && t0.elapsed().as_secs() < 5 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(
-            std::fs::read_to_string(&p).unwrap(),
-            "first\nsecond, in two writes\nno newline at the end\n"
-        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "first\nsecond, in two writes\nno newline at the end\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

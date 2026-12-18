@@ -60,7 +60,10 @@ fn add_moves_existing_folder_and_the_supervisor_mounts_it() {
     assert_eq!(read(data.join("top.txt")), "top\n");
     assert_eq!(read(data.join("sub/deep/b.txt")), "b\n");
     let journal = read(app_dir(&fx, "cache").join("state/journal.log"));
-    assert!(journal.contains("P /top.txt") && journal.contains("P /sub/deep/b.txt"), "moved files queued for the drive:\n{journal}");
+    assert!(
+        journal.contains("P /top.txt") && journal.contains("P /sub/deep/b.txt"),
+        "moved files queued for the drive:\n{journal}"
+    );
 
     // The config has the entry, with only what differs from the defaults.
     let cfg = config_text(&fx);
@@ -78,10 +81,23 @@ fn add_moves_existing_folder_and_the_supervisor_mounts_it() {
 
     let status = ok(&fx.cli(&["status"]));
     assert!(status.contains("supervisor: running"), "{status}");
-    assert!(status.contains("cache") && status.contains("running, pid") && status.contains("mounted: yes") && status.contains("(connected)"), "{status}");
+    assert!(
+        status.contains("cache")
+            && status.contains("running, pid")
+            && status.contains("mounted: yes")
+            && status.contains("(connected)"),
+        "{status}"
+    );
 
     // A second mount at the same place or with the same name is refused.
-    let again = err(&fx.cli(&["add", "--external", ext.to_str().unwrap(), "--name", "cache", fx.root.join("other").to_str().unwrap()]));
+    let again = err(&fx.cli(&[
+        "add",
+        "--external",
+        ext.to_str().unwrap(),
+        "--name",
+        "cache",
+        fx.root.join("other").to_str().unwrap(),
+    ]));
     assert!(again.contains("already a mount named 'cache'"), "{again}");
 }
 
@@ -122,7 +138,13 @@ fn add_refuses_an_entry_that_would_break_the_config() {
     let inner = outer.join("inner");
     write(outer.join("x"), "x\n");
     let before = config_text(&fx);
-    let text = err(&fx.cli(&["add", "--no-start", "--external", fx.drive.join("b").to_str().unwrap(), inner.to_str().unwrap()]));
+    let text = err(&fx.cli(&[
+        "add",
+        "--no-start",
+        "--external",
+        fx.drive.join("b").to_str().unwrap(),
+        inner.to_str().unwrap(),
+    ]));
     assert!(text.contains("overlap"), "{text}");
     assert_eq!(config_text(&fx), before);
     assert!(!inner.exists(), "nothing created for the refused mount");
@@ -142,7 +164,8 @@ fn setup_adds_and_writes_the_agent() {
     assert!(std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&plist).status().unwrap().success());
     let v = plist::Value::from_file(&plist).unwrap();
     let d = v.as_dictionary().unwrap();
-    let args: Vec<&str> = d.get("ProgramArguments").unwrap().as_array().unwrap().iter().map(|a| a.as_string().unwrap()).collect();
+    let args: Vec<&str> =
+        d.get("ProgramArguments").unwrap().as_array().unwrap().iter().map(|a| a.as_string().unwrap()).collect();
     assert!(args[0].ends_with("/extstore") && args[1..] == ["daemon"], "{args:?}");
     let env = d.get("EnvironmentVariables").unwrap().as_dictionary().unwrap();
     assert_eq!(env.get("HOME").unwrap().as_string(), Some(fx.home.to_str().unwrap()));
@@ -150,7 +173,13 @@ fn setup_adds_and_writes_the_agent() {
 
     // A second setup adds a second mount and leaves the agent as it is.
     let other = fx.home.join("other");
-    let text = ok(&fx.cli(&["setup", "--no-load", "--external", fx.drive.join("other").to_str().unwrap(), other.to_str().unwrap()]));
+    let text = ok(&fx.cli(&[
+        "setup",
+        "--no-load",
+        "--external",
+        fx.drive.join("other").to_str().unwrap(),
+        other.to_str().unwrap(),
+    ]));
     assert!(!text.contains("installed") && !text.contains("updated"), "{text}");
     assert!(config_text(&fx).contains("name = \"other\""));
 
@@ -167,10 +196,14 @@ fn mount_refuses_an_unknown_non_empty_folder() {
     let Some(fx) = Fixture::new("mount-nonempty") else { return };
     write(fx.mnt.join("precious.txt"), "keep me\n");
     let out = fx.cli(&[
-        "--local", fx.local.to_str().unwrap(),
-        "--state", fx.state.to_str().unwrap(),
-        "--external", fx.ext().to_str().unwrap(),
-        "-f", fx.mnt.to_str().unwrap(),
+        "--local",
+        fx.local.to_str().unwrap(),
+        "--state",
+        fx.state.to_str().unwrap(),
+        "--external",
+        fx.ext().to_str().unwrap(),
+        "-f",
+        fx.mnt.to_str().unwrap(),
     ]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not empty"), "{}", String::from_utf8_lossy(&out.stderr));

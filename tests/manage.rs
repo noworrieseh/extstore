@@ -11,8 +11,8 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use common::{
-    BIN, Daemon, Fixture, getx, is_mounted, listx, mnt, mount_toml, mounted, read, setx, support, wait_for, wait_mounted,
-    wait_unmounted, write,
+    BIN, Daemon, Fixture, getx, is_mounted, listx, mnt, mount_toml, mounted, read, setx, support, wait_for,
+    wait_mounted, wait_unmounted, write,
 };
 
 fn text(out: &Output) -> String {

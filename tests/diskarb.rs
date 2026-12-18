@@ -12,7 +12,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Daemon, Fixture, child_log, hdi_attach, hdi_force_detach, mnt, mount_toml, wait_for, wait_mounted, write};
+use common::{
+    Daemon, Fixture, child_log, hdi_attach, hdi_force_detach, mnt, mount_toml, wait_for, wait_mounted, write,
+};
 
 const LOG: &str = "info,progress=debug";
 

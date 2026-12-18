@@ -227,7 +227,8 @@ restart` (everything).
 ## Continuous integration and releases
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
-request: clippy with warnings as errors, a build of every target, and the
+request: `cargo fmt --check` (settings in `rustfmt.toml`; `make fmt`
+formats), clippy with warnings as errors, a build of every target, and the
 tests. GitHub's macOS runners cannot load macFUSE, so the tests that mount
 skip themselves there (`EXTSTORE_SKIP_MOUNT_TESTS=1`); run `make test`
 locally before a release.

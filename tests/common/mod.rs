@@ -53,11 +53,7 @@ pub fn is_mounted(p: &Path) -> bool {
 }
 
 fn run(cmd: &mut Command) -> bool {
-    cmd.stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
 
 /// Attach `image` at `mountpoint` (retrying briefly).
@@ -210,7 +206,9 @@ fn cpath(p: &Path) -> CString {
 pub fn getx(p: &Path, name: &str) -> Option<String> {
     let n = CString::new(name).unwrap();
     let mut buf = vec![0u8; 64 << 10];
-    let r = unsafe { libc::getxattr(cpath(p).as_ptr(), n.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), 0, libc::XATTR_NOFOLLOW) };
+    let r = unsafe {
+        libc::getxattr(cpath(p).as_ptr(), n.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), 0, libc::XATTR_NOFOLLOW)
+    };
     if r < 0 {
         return None;
     }
@@ -221,7 +219,16 @@ pub fn getx(p: &Path, name: &str) -> Option<String> {
 /// setxattr with `options` (e.g. `libc::XATTR_CREATE`).
 pub fn setx_flags(p: &Path, name: &str, v: &str, options: i32) -> std::io::Result<()> {
     let n = CString::new(name).unwrap();
-    let r = unsafe { libc::setxattr(cpath(p).as_ptr(), n.as_ptr(), v.as_ptr() as *const _, v.len(), 0, options | libc::XATTR_NOFOLLOW) };
+    let r = unsafe {
+        libc::setxattr(
+            cpath(p).as_ptr(),
+            n.as_ptr(),
+            v.as_ptr() as *const _,
+            v.len(),
+            0,
+            options | libc::XATTR_NOFOLLOW,
+        )
+    };
     if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
@@ -355,7 +362,9 @@ impl Fixture {
             return;
         }
         assert!(
-            run(Command::new("/usr/bin/hdiutil").args(["create", "-quiet", "-size", "256m", "-type", "SPARSE", "-fs", "APFS", "-volname", "TestDrive"]).arg(path)),
+            run(Command::new("/usr/bin/hdiutil")
+                .args(["create", "-quiet", "-size", "256m", "-type", "SPARSE", "-fs", "APFS", "-volname", "TestDrive"])
+                .arg(path)),
             "hdiutil create {} failed",
             path.display()
         );
@@ -430,10 +439,7 @@ impl Fixture {
             Ok(f) if !f.is_empty() => format!("{f},progress=debug"),
             _ => "info,progress=debug".to_string(),
         };
-        cmd.args(args)
-            .env("RUST_LOG", filter)
-            .stdout(logf.try_clone().unwrap())
-            .stderr(logf);
+        cmd.args(args).env("RUST_LOG", filter).stdout(logf.try_clone().unwrap()).stderr(logf);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -471,10 +477,14 @@ impl Fixture {
         let (local, state, ext, mnt, log) =
             (self.local.clone(), self.state.clone(), self.ext(), self.mnt.clone(), self.log.clone());
         let mut args: Vec<String> = [
-            "--name", "test",
-            "--local", local.to_str().unwrap(),
-            "--state", state.to_str().unwrap(),
-            "--external", ext.to_str().unwrap(),
+            "--name",
+            "test",
+            "--local",
+            local.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+            "--external",
+            ext.to_str().unwrap(),
         ]
         .iter()
         .map(|s| s.to_string())
@@ -514,18 +524,17 @@ impl Fixture {
 
     /// Like `start_with`, with extra environment for the mount.
     pub fn start_env(&mut self, extra: &[&str], env: &[(&str, &Path)]) {
-        let (local, state, ext, mnt, log) = (
-            self.local.clone(),
-            self.state.clone(),
-            self.ext(),
-            self.mnt.clone(),
-            self.log.clone(),
-        );
+        let (local, state, ext, mnt, log) =
+            (self.local.clone(), self.state.clone(), self.ext(), self.mnt.clone(), self.log.clone());
         let mut args = vec![
-            "--name", "test",
-            "--local", local.to_str().unwrap(),
-            "--state", state.to_str().unwrap(),
-            "--external", ext.to_str().unwrap(),
+            "--name",
+            "test",
+            "--local",
+            local.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+            "--external",
+            ext.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);
         self.start_at(&mnt, &args, env, &log);
@@ -860,11 +869,7 @@ impl Daemon {
         let stderr = fx.root.join("daemon.stderr");
         let f = fs::OpenOptions::new().create(true).append(true).open(&stderr).unwrap();
         let mut cmd = Command::new(BIN);
-        cmd.arg("daemon")
-            .env("HOME", &fx.home)
-            .env("RUST_LOG", rust_log)
-            .stdout(f.try_clone().unwrap())
-            .stderr(f);
+        cmd.arg("daemon").env("HOME", &fx.home).env("RUST_LOG", rust_log).stdout(f.try_clone().unwrap()).stderr(f);
         for (k, v) in env {
             cmd.env(k, v);
         }

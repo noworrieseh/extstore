@@ -439,15 +439,15 @@ pub fn pins(a: PinsArgs) -> ExitCode {
 
         if a.prune {
             if !drive {
-                eprintln!("extstore: {}: connect the external drive to prune (pinned folders that are only on the drive would look missing)", m.name);
+                eprintln!(
+                    "extstore: {}: connect the external drive to prune (pinned folders that are only on the drive would look missing)",
+                    m.name
+                );
                 ok = false;
                 continue;
             }
-            let gone: Vec<Vec<u8>> = entries
-                .iter()
-                .filter(|e| state_of(m, e, live, free) == "missing")
-                .map(|e| e.rel.clone())
-                .collect();
+            let gone: Vec<Vec<u8>> =
+                entries.iter().filter(|e| state_of(m, e, live, free) == "missing").map(|e| e.rel.clone()).collect();
             if let Err(e) = pins::edit(&m.state, |s| {
                 for g in &gone {
                     s.remove(g);
@@ -486,7 +486,11 @@ pub fn pins(a: PinsArgs) -> ExitCode {
             let _ = writeln!(out, "{} ({})", m.name, m.mountpoint.display());
         }
         if entries.is_empty() {
-            let _ = writeln!(out, "no pins{}", if several { String::new() } else { format!(" in {}", join_rel(&m.mountpoint, within).display()) });
+            let _ = writeln!(
+                out,
+                "no pins{}",
+                if several { String::new() } else { format!(" in {}", join_rel(&m.mountpoint, within).display()) }
+            );
             if several {
                 let _ = writeln!(out);
             }
@@ -499,7 +503,9 @@ pub fn pins(a: PinsArgs) -> ExitCode {
                 let drive = match &e.drive {
                     None => "?".into(),
                     Some(d) if d.files == 0 => "-".into(),
-                    Some(d) => format!("{} file{}, {}", d.files, if d.files == 1 { "" } else { "s" }, fmt_size(d.bytes)),
+                    Some(d) => {
+                        format!("{} file{}, {}", d.files, if d.files == 1 { "" } else { "s" }, fmt_size(d.bytes))
+                    }
                 };
                 [rel_str(&e.rel), local, drive, state_of(m, e, live, free).to_string()]
             })
@@ -511,14 +517,17 @@ pub fn pins(a: PinsArgs) -> ExitCode {
                 w[i] = w[i].max(r[i].chars().count());
             }
         }
-        let line = |c: [&str; 4]| format!("{:<w0$}  {:>w1$}  {:<w2$}  {}", c[0], c[1], c[2], c[3], w0 = w[0], w1 = w[1], w2 = w[2]);
+        let line = |c: [&str; 4]| {
+            format!("{:<w0$}  {:>w1$}  {:<w2$}  {}", c[0], c[1], c[2], c[3], w0 = w[0], w1 = w[1], w2 = w[2])
+        };
         let _ = writeln!(out, "{}", line(head).trim_end());
         for r in &rows {
             let _ = writeln!(out, "{}", line([&r[0], &r[1], &r[2], &r[3]]).trim_end());
         }
 
         // Totals, without counting nested pins twice.
-        let tops: Vec<&Entry> = entries.iter().filter(|e| !entries.iter().any(|o| o.rel != e.rel && pins::under(&e.rel, &o.rel))).collect();
+        let tops: Vec<&Entry> =
+            entries.iter().filter(|e| !entries.iter().any(|o| o.rel != e.rel && pins::under(&e.rel, &o.rel))).collect();
         let local: u64 = tops.iter().map(|e| e.local_bytes).sum();
         let limit = match m.max_local {
             Some(l) => format!("not counted toward the {} limit", fmt_size(l)),
@@ -539,7 +548,8 @@ pub fn pins(a: PinsArgs) -> ExitCode {
         );
         let missing = entries.iter().filter(|e| state_of(m, e, live, free) == "missing").count();
         if missing > 0 {
-            let _ = writeln!(out, "{missing} pinned path(s) exist on neither drive; `extstore pins --prune` removes them");
+            let _ =
+                writeln!(out, "{missing} pinned path(s) exist on neither drive; `extstore pins --prune` removes them");
         }
         if several {
             let _ = writeln!(out);

@@ -90,7 +90,16 @@ fn a_full_internal_drive_fails_writes_cleanly() {
     let (state, ext, mnt, log) = (fx.state.clone(), fx.ext(), fx.mnt.clone(), fx.log.clone());
     fx.start_at(
         &mnt,
-        &["--name", "test", "--local", local.to_str().unwrap(), "--state", state.to_str().unwrap(), "--external", ext.to_str().unwrap()],
+        &[
+            "--name",
+            "test",
+            "--local",
+            local.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+            "--external",
+            ext.to_str().unwrap(),
+        ],
         &[],
         &log,
     );

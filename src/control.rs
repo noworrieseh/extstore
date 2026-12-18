@@ -55,13 +55,24 @@ fn user_temp_dir() -> PathBuf {
 pub enum Request {
     Status,
     /// (Re)read this mount's entry from the config and start it.
-    Start { name: String },
-    Stop { name: String, force: bool },
-    Restart { name: String },
+    Start {
+        name: String,
+    },
+    Stop {
+        name: String,
+        force: bool,
+    },
+    Restart {
+        name: String,
+    },
     /// Apply the mount's journal to its drive.
-    Drain { name: String },
+    Drain {
+        name: String,
+    },
     /// Drop a mount that is no longer in the config (it must be stopped).
-    Forget { name: String },
+    Forget {
+        name: String,
+    },
     /// Re-read the config and apply what changed.
     Reload,
 }
@@ -72,7 +83,9 @@ pub enum Reply {
     Ok,
     Busy,
     DriveAbsent,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Status {
         mounts: Vec<MountStatus>,
         /// Why the config file on disk is not the one in effect, if it is not.
@@ -80,7 +93,9 @@ pub enum Reply {
         config_error: Option<String>,
     },
     /// Reply to `reload`: what it did, one line per mount that changed.
-    Reloaded { changes: Vec<String> },
+    Reloaded {
+        changes: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

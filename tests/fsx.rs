@@ -26,7 +26,10 @@ fn read_full_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
     while done < buf.len() {
         let n = f.read_at(&mut buf[done..], off + done as u64)?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("EOF at {}", off + done as u64)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("EOF at {}", off + done as u64),
+            ));
         }
         done += n;
     }
@@ -107,7 +110,14 @@ fn exercise(path: &Path, model: &mut Vec<u8>, rng: &mut Rng, ops: usize, seed: u
             88..94 => match fs::read(path) {
                 Ok(v) => {
                     if let Some(d) = first_diff(&v, model) {
-                        fail(i, &format!("whole-file read via new fd: mismatch at {d} (len {} vs {})", v.len(), model.len()));
+                        fail(
+                            i,
+                            &format!(
+                                "whole-file read via new fd: mismatch at {d} (len {} vs {})",
+                                v.len(),
+                                model.len()
+                            ),
+                        );
                     }
                 }
                 Err(e) => fail(i, &format!("whole-file read: {e}")),

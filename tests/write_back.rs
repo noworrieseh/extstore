@@ -46,11 +46,17 @@ fn changes_reach_connected_drive() {
     drive_becomes(&fx, "new.txt", Some("new\n"));
     drive_becomes(&fx, "d/e/f.txt", Some("deep\n"));
     drive_becomes(&fx, "ext.txt", Some("ext\nmore\n"));
-    assert!(wait_for(WRITEBACK, || fs::read_link(fx.ext().join("link")).ok().as_deref() == Some(std::path::Path::new("new.txt"))), "symlink written back");
+    assert!(
+        wait_for(WRITEBACK, || fs::read_link(fx.ext().join("link")).ok().as_deref()
+            == Some(std::path::Path::new("new.txt"))),
+        "symlink written back"
+    );
 
     fs::set_permissions(m.join("new.txt"), fs::Permissions::from_mode(0o600)).unwrap();
     assert!(
-        wait_for(WRITEBACK, || fs::metadata(fx.ext().join("new.txt")).map(|md| md.permissions().mode() & 0o777 == 0o600).unwrap_or(false)),
+        wait_for(WRITEBACK, || fs::metadata(fx.ext().join("new.txt"))
+            .map(|md| md.permissions().mode() & 0o777 == 0o600)
+            .unwrap_or(false)),
         "chmod of a local file written back"
     );
 
@@ -242,7 +248,11 @@ fn hard_links_become_separate_copies_kept_in_step() {
 }
 
 unsafe extern "C" {
-    fn renamex_np(from: *const std::os::raw::c_char, to: *const std::os::raw::c_char, flags: std::os::raw::c_uint) -> i32;
+    fn renamex_np(
+        from: *const std::os::raw::c_char,
+        to: *const std::os::raw::c_char,
+        flags: std::os::raw::c_uint,
+    ) -> i32;
 }
 const RENAME_SWAP: std::os::raw::c_uint = 0x2;
 const RENAME_EXCL: std::os::raw::c_uint = 0x4;

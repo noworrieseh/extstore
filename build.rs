@@ -26,11 +26,7 @@ fn main() {
         .probe("fuse3")
         .expect("libfuse3 from macFUSE 5.x not found (expected /usr/local/lib/pkgconfig/fuse3.pc)");
 
-    let include_args: Vec<String> = fuse
-        .include_paths
-        .iter()
-        .map(|p| format!("-I{}", p.display()))
-        .collect();
+    let include_args: Vec<String> = fuse.include_paths.iter().map(|p| format!("-I{}", p.display())).collect();
 
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")

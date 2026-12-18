@@ -135,13 +135,8 @@ impl ExtStore {
     /// Ancestors of `rel` on the drive as directories, replacing anything
     /// that is in the way (the local tree is authoritative).
     fn drive_parents(&self, rel: &[u8]) -> Result<(), Fail> {
-        let anc: Vec<&[u8]> = rel
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, c)| **c == b'/')
-            .map(|(i, _)| &rel[..i])
-            .collect();
+        let anc: Vec<&[u8]> =
+            rel.iter().enumerate().skip(1).filter(|(_, c)| **c == b'/').map(|(i, _)| &rel[..i]).collect();
         for dir in anc {
             let ep = self.drive_path(dir)?;
             match lstat(&ep) {
@@ -210,7 +205,12 @@ impl ExtStore {
 
                 self.begin_temp(&tmp_rel);
                 let rc = unsafe {
-                    libc::copyfile(lp.as_ptr(), tmp.as_ptr(), std::ptr::null_mut(), darwin::COPYFILE_ALL | libc::COPYFILE_NOFOLLOW)
+                    libc::copyfile(
+                        lp.as_ptr(),
+                        tmp.as_ptr(),
+                        std::ptr::null_mut(),
+                        darwin::COPYFILE_ALL | libc::COPYFILE_NOFOLLOW,
+                    )
                 };
                 // Removes the temp file; forgets it only once it is gone.
                 let discard = || {

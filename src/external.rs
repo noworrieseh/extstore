@@ -30,7 +30,10 @@ pub enum Probe {
     /// Root is on the same device as the local tree.
     SameDevice,
     /// A volume is mounted there, but not ours.
-    Mismatch { found: [u8; 16], expected: [u8; 16] },
+    Mismatch {
+        found: [u8; 16],
+        expected: [u8; 16],
+    },
     /// Mounted, but its UUID could not be read.
     NoUuid,
 }
@@ -54,12 +57,7 @@ pub struct External {
 impl External {
     /// `pinned` comes from `--external-uuid`; otherwise the UUID is read
     /// from (and, once learned, written to) `uuid_file`.
-    pub fn new(
-        root: &Path,
-        local_dev: libc::dev_t,
-        pinned: Option<[u8; 16]>,
-        uuid_file: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(root: &Path, local_dev: libc::dev_t, pinned: Option<[u8; 16]>, uuid_file: Option<PathBuf>) -> Self {
         let mut root_bytes = root.as_os_str().as_bytes().to_vec();
         while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
             root_bytes.pop();
@@ -129,9 +127,7 @@ impl External {
             return Probe::Absent;
         };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::stat(root.as_ptr(), &mut st) } != 0
-            || st.st_mode & libc::S_IFMT != libc::S_IFDIR
-        {
+        if unsafe { libc::stat(root.as_ptr(), &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Probe::Absent;
         }
         if st.st_dev == self.local_dev {
@@ -162,7 +158,8 @@ impl External {
         let p = self.probe();
         let present = matches!(p, Probe::Present(_));
         let was = self.present.swap(present, Ordering::AcqRel);
-        if was && !present
+        if was
+            && !present
             && let Some(f) = self.on_lost.get()
         {
             f();

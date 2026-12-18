@@ -68,7 +68,14 @@ fn connected_drive_semantics() {
     // Metadata changes on external-only entries happen in place.
     fs::set_permissions(m.join("shared/e.txt"), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::metadata(ext.join("shared/e.txt")).unwrap().permissions().mode() & 0o777, 0o600, "chmod in place");
-    assert!(Command::new("/usr/bin/xattr").args(["-w", "user.tag", "hello"]).arg(m.join("shared/e.txt")).status().unwrap().success());
+    assert!(
+        Command::new("/usr/bin/xattr")
+            .args(["-w", "user.tag", "hello"])
+            .arg(m.join("shared/e.txt"))
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_eq!(xattr_get(&ext.join("shared/e.txt"), "user.tag").as_deref(), Some("hello"), "xattr in place");
     assert!(!local.join("shared/e.txt").exists(), "metadata changes must not copy up");
 
@@ -173,11 +180,7 @@ fn other_volume_at_drive_path_is_ignored() {
 
     fx.start();
     let m = fx.mnt.clone();
-    assert_eq!(
-        read(fx.state.join("external-uuid")).trim(),
-        real_uuid,
-        "drive's volume UUID remembered in state dir"
-    );
+    assert_eq!(read(fx.state.join("external-uuid")).trim(), real_uuid, "drive's volume UUID remembered in state dir");
 
     // Swap in another volume at the same mount point.
     fx.unplug();
@@ -221,7 +224,8 @@ fn default_layout_under_home() {
     assert!(app.join("state").is_dir(), "state dir created");
 
     let tm = |p: &std::path::Path| {
-        String::from_utf8_lossy(&Command::new("/usr/bin/tmutil").arg("isexcluded").arg(p).output().unwrap().stdout).into_owned()
+        String::from_utf8_lossy(&Command::new("/usr/bin/tmutil").arg("isexcluded").arg(p).output().unwrap().stdout)
+            .into_owned()
     };
     assert!(tm(&app.join("data")).contains("[Excluded]"), "data excluded from Time Machine");
     assert!(tm(&app.join("state")).contains("[Included]"), "state not excluded");

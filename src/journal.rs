@@ -264,12 +264,8 @@ impl Journal {
     /// applied there.
     pub fn renamed(&self, from: &[u8], to: &[u8], on_drive: bool) {
         let mut g = self.inner.lock().unwrap();
-        let moved: Vec<Vec<u8>> = g
-            .pending_push
-            .iter()
-            .filter(|p| under(p, from))
-            .map(|p| reparent(p, from, to))
-            .collect();
+        let moved: Vec<Vec<u8>> =
+            g.pending_push.iter().filter(|p| under(p, from)).map(|p| reparent(p, from, to)).collect();
         if on_drive {
             g.add(Op::Rename(from.to_vec(), to.to_vec()), true);
         } else {
@@ -294,10 +290,7 @@ impl Journal {
         if g.hidden.contains_key(rel) {
             return true;
         }
-        rel.iter()
-            .enumerate()
-            .skip(1)
-            .any(|(i, &c)| c == b'/' && g.hidden.contains_key(&rel[..i]))
+        rel.iter().enumerate().skip(1).any(|(i, &c)| c == b'/' && g.hidden.contains_key(&rel[..i]))
     }
 
     /// True if `rel` (or something below it) has changes not yet on the drive.

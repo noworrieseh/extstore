@@ -2,12 +2,12 @@
 //! (as libfuse hands them to us, always starting with '/') to backing
 //! paths. The union rules live in `union.rs`.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
@@ -91,14 +91,8 @@ impl ExtStore {
         while local_root_bytes.len() > 1 && local_root_bytes.ends_with(b"/") {
             local_root_bytes.pop();
         }
-        let external = external_root.map(|r| {
-            External::new(
-                r,
-                meta.dev() as libc::dev_t,
-                external_uuid,
-                Some(state_dir.join("external-uuid")),
-            )
-        });
+        let external = external_root
+            .map(|r| External::new(r, meta.dev() as libc::dev_t, external_uuid, Some(state_dir.join("external-uuid"))));
         let journal = match external {
             Some(_) => Some(Journal::open(&state_dir.join("journal.log"))?),
             None => None,

@@ -33,9 +33,7 @@ fn child_rel(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 fn collect(path: &Path, rel: Vec<u8>, out: &mut Vec<Vec<u8>>) {
     let is_dir = fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
     out.push(rel.clone());
-    if is_dir
-        && let Ok(rd) = fs::read_dir(path)
-    {
+    if is_dir && let Ok(rd) = fs::read_dir(path) {
         for e in rd.flatten() {
             collect(&e.path(), child_rel(&rel, e.file_name().as_bytes()), out);
         }
@@ -81,7 +79,8 @@ mod tests {
 
     #[test]
     fn merges_with_incoming_winning() {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/adopt-{}", std::process::id()));
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("testdata/unit/adopt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (from, to) = (base.join("from"), base.join("to"));
         fs::create_dir_all(from.join("d/sub")).unwrap();
@@ -95,7 +94,8 @@ mod tests {
         fs::write(to.join("was-dir/y"), "y").unwrap();
         fs::write(from.join("was-dir"), "now a file").unwrap();
 
-        let mut rels: Vec<String> = adopt(&from, &to).unwrap().iter().map(|r| String::from_utf8_lossy(r).into_owned()).collect();
+        let mut rels: Vec<String> =
+            adopt(&from, &to).unwrap().iter().map(|r| String::from_utf8_lossy(r).into_owned()).collect();
         rels.sort();
         assert_eq!(rels, ["/d", "/d/clash.txt", "/d/sub", "/d/sub/x", "/new.txt", "/was-dir"]);
         assert_eq!(fs::read_to_string(to.join("d/clash.txt")).unwrap(), "incoming");

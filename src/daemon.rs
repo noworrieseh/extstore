@@ -37,9 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conf::{self, Config, MountConf};
+use crate::control::{self, MountStatus, Reply, Request};
 use crate::diskarb;
 use crate::external::fmt_uuid;
-use crate::control::{self, MountStatus, Reply, Request};
 use crate::logfile::{self, LogPump, RotatingFile, SharedLog};
 use crate::protocol::{self, EXIT_CONFIG, EXIT_TEMPFAIL, FD_ENV, FromChild, ToChild};
 use crate::{DaemonArgs, commands, config};
@@ -309,9 +309,9 @@ pub fn run(args: DaemonArgs) -> ExitCode {
     }
     // Without it the mounts simply keep polling their drives every second
     // (`EXTSTORE_TEST_NO_DISKARB` turns it off, for tests).
-    let da = match std::env::var_os("EXTSTORE_TEST_NO_DISKARB").map_or_else(diskarb::start, |_| {
-        Err(io::Error::other("turned off by EXTSTORE_TEST_NO_DISKARB"))
-    }) {
+    let da = match std::env::var_os("EXTSTORE_TEST_NO_DISKARB")
+        .map_or_else(diskarb::start, |_| Err(io::Error::other("turned off by EXTSTORE_TEST_NO_DISKARB")))
+    {
         Ok((rx, wake)) => match watch_read(&kq, wake.as_raw_fd()) {
             Ok(()) => Some((rx, wake)),
             Err(e) => {
@@ -395,7 +395,14 @@ impl Supervisor {
                 return;
             }
             let n = unsafe {
-                libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, events.as_mut_ptr(), events.len() as _, std::ptr::null())
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as _,
+                    std::ptr::null(),
+                )
             };
             if n < 0 {
                 let e = io::Error::last_os_error();
@@ -453,7 +460,11 @@ impl Supervisor {
             if let State::Starting = k.state {
                 let p = k.proc.as_mut().expect("starting kid has a process");
                 if now.duration_since(p.started) > START_TIMEOUT && !p.termed {
-                    log::warn!("'{}' did not report ready in {}s; terminating it", k.conf.name, START_TIMEOUT.as_secs());
+                    log::warn!(
+                        "'{}' did not report ready in {}s; terminating it",
+                        k.conf.name,
+                        START_TIMEOUT.as_secs()
+                    );
                     signal_child(&p.child, libc::SIGTERM);
                     p.termed = true;
                     p.stop_sent.get_or_insert(now);
@@ -727,7 +738,9 @@ impl Supervisor {
             self.accept();
         } else if self.da.as_ref().is_some_and(|(_, w)| w.as_raw_fd() == fd) {
             self.volume_events();
-        } else if let Some(i) = self.kids.iter().position(|k| k.proc.as_ref().is_some_and(|p| p.sock_open && p.sock.as_raw_fd() == fd)) {
+        } else if let Some(i) =
+            self.kids.iter().position(|k| k.proc.as_ref().is_some_and(|p| p.sock_open && p.sock.as_raw_fd() == fd))
+        {
             self.drain_socket(i);
         } else if let Some(cid) = self.clients.iter().find(|(_, c)| c.stream.as_raw_fd() == fd).map(|(id, _)| *id) {
             self.client_readable(cid);
@@ -865,7 +878,9 @@ impl Supervisor {
                 }
             };
             let (mut uid, mut gid) = (0, 0);
-            if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 || uid != unsafe { libc::getuid() } {
+            if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0
+                || uid != unsafe { libc::getuid() }
+            {
                 log::warn!("control socket: refusing a connection from uid {uid}");
                 continue;
             }
@@ -1028,7 +1043,8 @@ impl Supervisor {
             State::Running => return self.reply(cid, &Reply::Ok),
             State::Starting => {}
             State::Stopping => {
-                return self.reply(cid, &Reply::Error { message: format!("'{name}' is stopping; try again when it has") });
+                return self
+                    .reply(cid, &Reply::Error { message: format!("'{name}' is stopping; try again when it has") });
             }
             State::Waiting(_) | State::Stopped | State::Failed(_) => {
                 log::info!("starting '{name}' (requested)");
@@ -1145,7 +1161,8 @@ fn needs_restart(a: &MountConf, b: &MountConf) -> bool {
 }
 
 fn limits_differ(a: &MountConf, b: &MountConf) -> bool {
-    (a.max_local, a.min_free, a.evict_interval, a.promote_after) != (b.max_local, b.min_free, b.evict_interval, b.promote_after)
+    (a.max_local, a.min_free, a.evict_interval, a.promote_after)
+        != (b.max_local, b.min_free, b.evict_interval, b.promote_after)
 }
 
 impl Supervisor {
@@ -1336,7 +1353,9 @@ fn status_of(k: &Kid) -> MountStatus {
         State::Stopping => ("stopping", None),
         State::Stopped if !k.conf.enabled => ("stopped", Some("disabled in the config".into())),
         State::Stopped => ("stopped", None),
-        State::Failed(_) if k.conf.removing => ("removing", Some("`extstore remove` did not finish; run it again".into())),
+        State::Failed(_) if k.conf.removing => {
+            ("removing", Some("`extstore remove` did not finish; run it again".into()))
+        }
         State::Failed(why) => ("failed", Some(why.clone())),
     };
     MountStatus {
@@ -1383,7 +1402,12 @@ mod tests {
     fn what_needs_a_restart() {
         let base = mount("max_local = \"20G\"");
         // Limits change live.
-        for live in ["max_local = \"5G\"", "max_local = \"20G\"\nmin_free = \"2G\"", "max_local = \"20G\"\nevict_interval = 5", "max_local = \"20G\"\npromote_after = 0"] {
+        for live in [
+            "max_local = \"5G\"",
+            "max_local = \"20G\"\nmin_free = \"2G\"",
+            "max_local = \"20G\"\nevict_interval = 5",
+            "max_local = \"20G\"\npromote_after = 0",
+        ] {
             let m = mount(live);
             assert!(!needs_restart(&base, &m) && limits_differ(&base, &m), "{live}");
         }
@@ -1391,7 +1415,8 @@ mod tests {
         let m = mount("max_local = \"20G\"\ncrash_loop_limit = 9");
         assert!(!needs_restart(&base, &m) && !limits_differ(&base, &m));
         // Adding or removing the limit, or anything else on the command line.
-        for restart in ["", "max_local = \"20G\"\noptions = [\"backend=fskit\"]", "max_local = \"20G\"\nlocal = \"/l\""] {
+        for restart in ["", "max_local = \"20G\"\noptions = [\"backend=fskit\"]", "max_local = \"20G\"\nlocal = \"/l\""]
+        {
             assert!(needs_restart(&base, &mount(restart)), "{restart:?}");
         }
         assert!(needs_restart(&mount(""), &base));

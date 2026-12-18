@@ -123,7 +123,14 @@ fn copy_missing(src: &Path, dst: &Path, t: &mut Totals, fail_after: Option<u64>)
             if created {
                 // Mode, times, xattrs of the folder (best effort).
                 let (cs, cd) = (cpath(&s)?, cpath(&d)?);
-                unsafe { libc::copyfile(cs.as_ptr(), cd.as_ptr(), std::ptr::null_mut(), darwin::COPYFILE_ALL & !libc::COPYFILE_DATA) };
+                unsafe {
+                    libc::copyfile(
+                        cs.as_ptr(),
+                        cd.as_ptr(),
+                        std::ptr::null_mut(),
+                        darwin::COPYFILE_ALL & !libc::COPYFILE_DATA,
+                    )
+                };
             }
             continue;
         }
@@ -139,7 +146,12 @@ fn copy_missing(src: &Path, dst: &Path, t: &mut Totals, fail_after: Option<u64>)
         let tmp = dst.join(OsStr::from_bytes(&tmp_name));
         let (cs, ct) = (cpath(&s)?, cpath(&tmp)?);
         let r = unsafe {
-            libc::copyfile(cs.as_ptr(), ct.as_ptr(), std::ptr::null_mut(), darwin::COPYFILE_ALL | libc::COPYFILE_NOFOLLOW)
+            libc::copyfile(
+                cs.as_ptr(),
+                ct.as_ptr(),
+                std::ptr::null_mut(),
+                darwin::COPYFILE_ALL | libc::COPYFILE_NOFOLLOW,
+            )
         };
         if r != 0 {
             let e = io::Error::last_os_error();
@@ -173,7 +185,8 @@ fn get_xattr(c: &CString, name: &CString) -> Option<Vec<u8>> {
         return None;
     }
     let mut v = vec![0u8; n as usize];
-    let n = unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), v.as_mut_ptr().cast(), v.len(), 0, darwin::XATTR_NOFOLLOW) };
+    let n =
+        unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), v.as_mut_ptr().cast(), v.len(), 0, darwin::XATTR_NOFOLLOW) };
     if n < 0 {
         return None;
     }
@@ -265,7 +278,8 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit").join(format!("{name}-{}", std::process::id()));
+        let d =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit").join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

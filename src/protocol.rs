@@ -108,7 +108,10 @@ mod tests {
     #[test]
     fn round_trip() {
         let all = [
-            FromChild::Ready { mountpoint: "/Users/u/.cache".into(), external_uuid: Some("6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into()) },
+            FromChild::Ready {
+                mountpoint: "/Users/u/.cache".into(),
+                external_uuid: Some("6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into()),
+            },
             FromChild::Ready { mountpoint: "/x".into(), external_uuid: None },
             FromChild::Drive { present: false },
             FromChild::Stats { journal_pending: 0, local_bytes: Some(1 << 30) },

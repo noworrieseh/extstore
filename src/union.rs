@@ -30,9 +30,7 @@ use crate::fs::ExtStore;
 pub const COPYUP_PREFIX: &[u8] = b".extstore-copyup.";
 
 fn errno() -> c_int {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
 /// lstat that maps "not there" to `None`.
@@ -180,10 +178,7 @@ impl ExtStore {
                 Some(_) => return Err(libc::ENOTDIR),
                 None => {}
             }
-            let mode = self
-                .local_stat(dir)?
-                .map(|(_, st)| st.st_mode & 0o7777)
-                .unwrap_or(0o755);
+            let mode = self.local_stat(dir)?.map(|(_, st)| st.st_mode & 0o7777).unwrap_or(0o755);
             if unsafe { libc::mkdir(ep.as_ptr(), mode) } != 0 && errno() != libc::EEXIST {
                 return Err(errno());
             }

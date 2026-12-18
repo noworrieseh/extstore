@@ -203,11 +203,7 @@ struct Candidate {
 }
 
 fn systime(sec: i64, nsec: i64) -> SystemTime {
-    if sec >= 0 {
-        UNIX_EPOCH + Duration::new(sec as u64, nsec.clamp(0, 999_999_999) as u32)
-    } else {
-        UNIX_EPOCH
-    }
+    if sec >= 0 { UNIX_EPOCH + Duration::new(sec as u64, nsec.clamp(0, 999_999_999) as u32) } else { UNIX_EPOCH }
 }
 
 /// Same contents as far as size and mtime can tell.
@@ -250,7 +246,8 @@ impl ExtStore {
                     total += alloc;
                     let Ok(path) = CString::new(e.path().as_os_str().as_bytes()) else { continue };
                     let Ok(Some(st)) = lstat(&path) else { continue };
-                    let mut recency = systime(st.st_atime, st.st_atime_nsec).max(systime(st.st_mtime, st.st_mtime_nsec));
+                    let mut recency =
+                        systime(st.st_atime, st.st_atime_nsec).max(systime(st.st_mtime, st.st_mtime_nsec));
                     if let Some(t) = accessed.get(&rel) {
                         recency = recency.max(*t);
                     }
@@ -339,7 +336,9 @@ impl ExtStore {
             );
         }
         if total > limit {
-            log::debug!("still over the limit: remaining files are open, not yet written back, or newer than the drive's");
+            log::debug!(
+                "still over the limit: remaining files are open, not yet written back, or newer than the drive's"
+            );
         }
         total
     }

@@ -73,13 +73,7 @@ impl Handle {
     /// `fi` must be null or point to a `fuse_file_info` whose `fh` is zero or
     /// came from `into_fh` and has not been released.
     pub unsafe fn get<'a>(fi: *mut fuse_file_info) -> Option<&'a Handle> {
-        unsafe {
-            if fi.is_null() || (*fi).fh == 0 {
-                None
-            } else {
-                Some(&*((*fi).fh as *const Handle))
-            }
-        }
+        unsafe { if fi.is_null() || (*fi).fh == 0 { None } else { Some(&*((*fi).fh as *const Handle)) } }
     }
 
     /// The file handle behind `fi`, if it is one.

@@ -8,6 +8,7 @@
 #   make install         copy the binary to $(BINDIR) (default ~/.local/bin)
 #   make uninstall       remove it again
 #   make lint            clippy
+#   make fmt             format the code (make fmt-check: check only, as CI does)
 #   make coverage        line coverage summary (cargo-llvm-cov)
 #   make clean
 #
@@ -31,7 +32,7 @@ CARGO_PROFILE :=
 endif
 BIN := target/$(if $(filter release,$(PROFILE)),release,debug)/extstore
 
-.PHONY: all build universal debug test test-unit lint coverage coverage-html install uninstall clean help
+.PHONY: all build universal debug test test-unit lint fmt fmt-check coverage coverage-html install uninstall clean help
 
 all: build
 
@@ -65,6 +66,12 @@ test-%:
 lint:
 	$(CARGO) clippy --all-targets
 
+fmt:
+	$(CARGO) fmt
+
+fmt-check:
+	$(CARGO) fmt --check
+
 # Needs `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview`.
 coverage:
 	$(CARGO) llvm-cov --summary-only
@@ -85,4 +92,4 @@ clean:
 	$(CARGO) clean
 
 help:
-	sed -n '2,13s/^# \{0,1\}//p' $(MAKEFILE_LIST)
+	sed -n '2,14s/^# \{0,1\}//p' $(MAKEFILE_LIST)

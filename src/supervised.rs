@@ -152,9 +152,9 @@ fn send_stats() {
     let cache = &fs.cache;
     send(&FromChild::Stats {
         journal_pending: fs.journal.as_ref().map_or(0, |j| j.len() as u64),
-        local_bytes: cache.limit().map(|_| {
-            cache.usage.load(Ordering::Relaxed) + cache.pinned_usage.load(Ordering::Relaxed)
-        }),
+        local_bytes: cache
+            .limit()
+            .map(|_| cache.usage.load(Ordering::Relaxed) + cache.pinned_usage.load(Ordering::Relaxed)),
     });
 }
 
@@ -187,21 +187,19 @@ fn handle(line: &str) {
                 log::info!("supervisor asked to stop, but the mount is busy");
                 send(&FromChild::Busy);
             }
-            Err(e) => send(&FromChild::Error {
-                message: format!("unmount: {}", io::Error::from_raw_os_error(e)),
-            }),
+            Err(e) => send(&FromChild::Error { message: format!("unmount: {}", io::Error::from_raw_os_error(e)) }),
         },
         Ok(ToChild::Drain) => {
             // Can take a while (large files): answer from its own thread so
             // a `stop` meanwhile is still read.
-            std::thread::Builder::new()
-                .name("extstore-drain".into())
-                .spawn(|| send(&drain()))
-                .expect("spawning drain");
+            std::thread::Builder::new().name("extstore-drain".into()).spawn(|| send(&drain())).expect("spawning drain");
         }
         Ok(ToChild::DriveWatch) => {
             if let Some(ext) = fs::get().external.as_ref() {
-                log::info!("the supervisor reports volume changes; checking the drive every {}s otherwise", WATCHED_POLL.as_secs());
+                log::info!(
+                    "the supervisor reports volume changes; checking the drive every {}s otherwise",
+                    WATCHED_POLL.as_secs()
+                );
                 ext.set_poll_interval(WATCHED_POLL);
             }
         }

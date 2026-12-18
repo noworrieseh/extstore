@@ -334,10 +334,7 @@ pub fn path_in(home: &Path) -> PathBuf {
 /// document (comments and layout are kept), validate the result as a whole,
 /// and replace the file atomically. Nothing is written if `f` or the
 /// validation fails.
-pub fn edit(
-    home: &Path,
-    f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
-) -> Result<Config, String> {
+pub fn edit(home: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>) -> Result<Config, String> {
     use std::os::fd::AsRawFd;
     let root = config::support_root(home);
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -370,15 +367,13 @@ pub fn edit(
 /// Index of the `[[mount]]` named `name` (explicitly or by derivation).
 pub fn find_mount(doc: &toml_edit::DocumentMut, name: &str, home: &Path) -> Option<usize> {
     let arr = doc.get("mount")?.as_array_of_tables()?;
-    arr.iter().position(|t| {
-        match t.get("name").and_then(|v| v.as_str()) {
-            Some(n) => n == name,
-            None => t
-                .get("mountpoint")
-                .and_then(|v| v.as_str())
-                .and_then(|mp| path(mp, home, "mountpoint").ok())
-                .is_some_and(|mp| config::derive_name(&mp, home) == name),
-        }
+    arr.iter().position(|t| match t.get("name").and_then(|v| v.as_str()) {
+        Some(n) => n == name,
+        None => t
+            .get("mountpoint")
+            .and_then(|v| v.as_str())
+            .and_then(|mp| path(mp, home, "mountpoint").ok())
+            .is_some_and(|mp| config::derive_name(&mp, home) == name),
     })
 }
 
@@ -469,7 +464,11 @@ mod tests {
         assert_eq!((m.evict_interval, m.promote_after), (30, 2));
         assert_eq!(
             m.policy,
-            Policy { crash_loop_limit: 5, crash_loop_window: Duration::from_secs(600), backoff_max: Duration::from_secs(300) }
+            Policy {
+                crash_loop_limit: 5,
+                crash_loop_window: Duration::from_secs(600),
+                backoff_max: Duration::from_secs(300)
+            }
         );
         assert!(m.enabled && m.restore_on_remove);
         assert_eq!(m.local_dir(&home()), PathBuf::from("/Users/u/Library/Application Support/extstore/cache/data"));
@@ -515,7 +514,10 @@ mod tests {
             ("[defaults]\nlog_keep = 1\n", "unknown key `log_keep` in [defaults]"),
             ("[other]\n", "unknown section"),
             ("[[mount]]\nmountpoint = \"rel/a\"\n", "must be absolute"),
-            ("[[mount]]\nmountpoint = \"/a\"\n[[mount]]\nmountpoint = \"/b/a\"\nname = \"a\"\n", "two mounts are named 'a'"),
+            (
+                "[[mount]]\nmountpoint = \"/a\"\n[[mount]]\nmountpoint = \"/b/a\"\nname = \"a\"\n",
+                "two mounts are named 'a'",
+            ),
             ("[[mount]]\nmountpoint = \"/a\"\n[[mount]]\nmountpoint = \"/a/b\"\n", "overlap"),
             ("[[mount]]\nmountpoint = \"/a\"\nlocal = \"/a/data\"\n", "overlap"),
             ("[[mount]]\nmountpoint = \"/a\"\nmax_local = \"1G\"\n", "max_local needs external"),
@@ -533,11 +535,16 @@ mod tests {
 
     #[test]
     fn edits_keep_comments_and_validate() {
-        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/conf-edit-{}", std::process::id()));
+        let home =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/conf-edit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let f = path_in(&home);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(&f, "# my mounts\n[defaults]\nmin_free = \"2G\" # keep room\n\n[[mount]]\nmountpoint = \"~/.cache\"\n").unwrap();
+        std::fs::write(
+            &f,
+            "# my mounts\n[defaults]\nmin_free = \"2G\" # keep room\n\n[[mount]]\nmountpoint = \"~/.cache\"\n",
+        )
+        .unwrap();
 
         let cfg = edit(&home, |doc| {
             let mut t = toml_edit::Table::new();

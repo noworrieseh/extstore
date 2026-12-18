@@ -25,7 +25,11 @@ fn cli(fx: &Fixture, args: &[&str]) -> (bool, String, String) {
     full.insert(1, "--state");
     full.insert(2, &state);
     let o = fx.cli(&full);
-    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
 }
 
 fn s(p: &Path) -> &str {
@@ -34,7 +38,11 @@ fn s(p: &Path) -> &str {
 
 fn on_drive(fx: &Fixture, rel: &str, data: &[u8]) {
     let p = fx.ext().join(rel);
-    assert!(wait_for(WRITEBACK, || try_read(&p).as_deref() == Some(data)), "{rel} never reached the drive\n{}", fx.log_text());
+    assert!(
+        wait_for(WRITEBACK, || try_read(&p).as_deref() == Some(data)),
+        "{rel} never reached the drive\n{}",
+        fx.log_text()
+    );
 }
 
 /// Allocated bytes of local files outside `keep/`.
@@ -73,7 +81,10 @@ fn pinned_files_are_kept_and_not_counted() {
         fx.log_text()
     );
     let names = fx.local_usage().1;
-    assert!(names.contains(&"keep/k0".into()) && names.contains(&"keep/k1".into()), "pinned files never evicted: {names:?}");
+    assert!(
+        names.contains(&"keep/k0".into()) && names.contains(&"keep/k1".into()),
+        "pinned files never evicted: {names:?}"
+    );
     assert!(fx.local_usage().0 > 2 * MB as u64, "pinned files do not count toward the limit");
 
     // The attribute as the mount shows it; never stored on backing files.

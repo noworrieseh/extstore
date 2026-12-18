@@ -67,44 +67,53 @@ fn worker(
                 let name = format!("f{}", rng.below(24));
                 let len = rng.below(16 << 10);
                 let data = rng.bytes(len);
-                fs::write(dir.join(&name), &data).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("write {name}: {e}"))));
+                fs::write(dir.join(&name), &data)
+                    .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("write {name}: {e}"))));
                 model.insert(name, data);
             }
             20..30 => {
                 if let Some(name) = pick(&mut rng, &model) {
                     let len = 1 + rng.below(4096);
                     let extra = rng.bytes(len);
-                    let mut f = OpenOptions::new().append(true).open(dir.join(&name)).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("open {name}: {e}"))));
+                    let mut f = OpenOptions::new()
+                        .append(true)
+                        .open(dir.join(&name))
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("open {name}: {e}"))));
                     f.write_all(&extra).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("append {name}: {e}"))));
                     model.get_mut(&name).unwrap().extend_from_slice(&extra);
                 }
             }
             30..45 => {
                 if let Some(name) = pick(&mut rng, &model) {
-                    let got = fs::read(dir.join(&name)).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("read {name}: {e}"))));
+                    let got = fs::read(dir.join(&name))
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("read {name}: {e}"))));
                     assert!(got == model[&name], "{}", ctx(i, &format!("content of {name} differs")));
                 }
             }
             45..52 => {
                 if let Some(from) = pick(&mut rng, &model) {
                     let to = format!("f{}", rng.below(24));
-                    fs::rename(dir.join(&from), dir.join(&to)).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("rename {from} -> {to}: {e}"))));
+                    fs::rename(dir.join(&from), dir.join(&to))
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("rename {from} -> {to}: {e}"))));
                     let data = model.remove(&from).unwrap();
                     model.insert(to, data);
                 }
             }
             52..58 => {
                 if let Some(name) = pick(&mut rng, &model) {
-                    fs::remove_file(dir.join(&name)).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("unlink {name}: {e}"))));
+                    fs::remove_file(dir.join(&name))
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("unlink {name}: {e}"))));
                     model.remove(&name);
                 }
             }
             58..62 => {
                 let sub = dir.join(format!("d{}", rng.below(3)));
                 if sub.exists() {
-                    fs::remove_dir(&sub).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("rmdir {}: {e}", sub.display()))));
+                    fs::remove_dir(&sub)
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("rmdir {}: {e}", sub.display()))));
                 } else {
-                    fs::create_dir(&sub).unwrap_or_else(|e| panic!("{}", ctx(i, &format!("mkdir {}: {e}", sub.display()))));
+                    fs::create_dir(&sub)
+                        .unwrap_or_else(|e| panic!("{}", ctx(i, &format!("mkdir {}: {e}", sub.display()))));
                 }
             }
             62..70 => {
@@ -121,7 +130,11 @@ fn worker(
                 let j = rng.below(SHARED_FILES);
                 match fs::read(mnt.join(format!("shared/s{j}"))) {
                     Ok(v) => {
-                        assert!(v == shared_content(j), "{}", ctx(i, &format!("shared/s{j} content differs ({} bytes)", v.len())));
+                        assert!(
+                            v == shared_content(j),
+                            "{}",
+                            ctx(i, &format!("shared/s{j} content differs ({} bytes)", v.len()))
+                        );
                         stats.shared_ok.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) if drive_gone(&e) => {
@@ -332,7 +345,8 @@ fn concurrent_copy_up_of_one_file() {
     let expected: Vec<String> = (0..WORKERS).map(|i| format!("line {i}")).collect();
     assert_eq!(lines, expected, "every appender's line present exactly once:\n{text}");
     assert!(
-        common::wait_for(common::WRITEBACK, || fs::read_to_string(fx.ext().join("log.txt")).ok().as_deref() == Some(text.as_str())),
+        common::wait_for(common::WRITEBACK, || fs::read_to_string(fx.ext().join("log.txt")).ok().as_deref()
+            == Some(text.as_str())),
         "final contents written back to the drive"
     );
     let leftovers: Vec<_> = fs::read_dir(&fx.local)

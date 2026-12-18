@@ -15,7 +15,10 @@ use crate::commands::{self, MountState};
 use crate::conf::{self, Config, MountConf};
 use crate::control::{self, MountStatus, Reply, Request};
 use crate::journal::Journal;
-use crate::{AddArgs, AgentArgs, AgentCmd, NameArgs, RemoveArgs, SetupArgs, StatusArgs, StopArgs, agent, config, external, pins, restore};
+use crate::{
+    AddArgs, AgentArgs, AgentCmd, NameArgs, RemoveArgs, SetupArgs, StatusArgs, StopArgs, agent, config, external, pins,
+    restore,
+};
 
 /// How long `start` and `restart` wait for the mount to come up.
 const START_WAIT: Duration = Duration::from_secs(60);
@@ -100,7 +103,8 @@ fn agent_install(home: &Path, no_load: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot find my own executable: {e}"))?;
     let path = agent::plist_path(home);
     let stderr = config::support_root(home).join("supervisor.stderr");
-    let written = agent::write(&path, &agent::plist(&exe, home, &stderr)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let written =
+        agent::write(&path, &agent::plist(&exe, home, &stderr)).map_err(|e| format!("{}: {e}", path.display()))?;
     match written {
         agent::Written::Created => println!("installed {} (runs {} daemon)", path.display(), exe.display()),
         agent::Written::Updated => println!("updated {} (runs {} daemon)", path.display(), exe.display()),
@@ -156,7 +160,9 @@ fn add_with(a: &AddArgs, start: bool) -> ExitCode {
     };
     match commands::mount_state(&mp) {
         MountState::NotMounted => {}
-        MountState::Stale => return fail(format!("{} is a dead mount; run `umount -f {}` first", mp.display(), mp.display())),
+        MountState::Stale => {
+            return fail(format!("{} is a dead mount; run `umount -f {}` first", mp.display(), mp.display()));
+        }
         MountState::Live(from) => return fail(format!("{} is mounted ({from}); unmount it first", mp.display())),
     }
     match std::fs::symlink_metadata(&mp) {
@@ -580,7 +586,9 @@ pub fn remove(a: RemoveArgs) -> ExitCode {
                 Ok(()) => println!("deleted {}", ext.display()),
                 Err(e) => return fail(format!("deleting {}: {e}", ext.display())),
             },
-            (Some(ext), false) => println!("the drive folder {} was kept; delete it when you no longer need it", ext.display()),
+            (Some(ext), false) => {
+                println!("the drive folder {} was kept; delete it when you no longer need it", ext.display())
+            }
             _ => {}
         }
         println!("'{}' removed; {} is an ordinary folder again", m.name, m.mountpoint.display());
@@ -653,7 +661,11 @@ pub fn status(a: StatusArgs) -> ExitCode {
                 println!("config:     NOT APPLIED, the mounts run with the last valid one: {e}");
                 for s in mounts.iter().filter(|s| a.name.as_ref().is_none_or(|n| *n == s.name)) {
                     println!("{}", s.name);
-                    println!("  state           {}{}", s.state, s.pid.map(|p| format!(", pid {p}")).unwrap_or_default());
+                    println!(
+                        "  state           {}{}",
+                        s.state,
+                        s.pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+                    );
                     println!("  mount point     {}", s.mountpoint);
                 }
                 return ExitCode::SUCCESS;
@@ -699,7 +711,8 @@ pub fn status(a: StatusArgs) -> ExitCode {
         .ok()
         .and_then(|a| a.first().cloned())
         .map(|exe| {
-            let missing = if Path::new(&exe).exists() { "" } else { ", which is missing: run `extstore agent install` again" };
+            let missing =
+                if Path::new(&exe).exists() { "" } else { ", which is missing: run `extstore agent install` again" };
             format!(", runs {exe}{missing}")
         })
         .unwrap_or_default();
@@ -745,7 +758,12 @@ pub fn status(a: StatusArgs) -> ExitCode {
             println!("  external        {e}  ({c})");
         }
         let limit = o.max_local.map(|l| format!(" of {} MB limit", l >> 20)).unwrap_or_default();
-        println!("  internal copy   {}  ({} files, {} MB{limit})", o.internal, o.internal_files, o.internal_bytes >> 20);
+        println!(
+            "  internal copy   {}  ({} files, {} MB{limit})",
+            o.internal,
+            o.internal_files,
+            o.internal_bytes >> 20
+        );
         println!("  pending         {} change(s) not yet on the drive", o.pending);
         let (local, state) = (m.local_dir(&home), m.state_dir(&home));
         if let Some(s) = crate::pincmd::summary(&state, &local, m.external.as_deref()) {

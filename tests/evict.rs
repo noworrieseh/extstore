@@ -24,7 +24,11 @@ fn content(tag: u64, len: usize) -> Vec<u8> {
 /// Wait until the drive holds `data` at `rel`.
 fn on_drive(fx: &Fixture, rel: &str, data: &[u8]) {
     let p = fx.ext().join(rel);
-    assert!(wait_for(WRITEBACK, || try_read(&p).as_deref() == Some(data)), "{rel} never reached the drive\n{}", fx.log_text());
+    assert!(
+        wait_for(WRITEBACK, || try_read(&p).as_deref() == Some(data)),
+        "{rel} never reached the drive\n{}",
+        fx.log_text()
+    );
 }
 
 fn local_names(fx: &Fixture) -> Vec<String> {
@@ -61,7 +65,8 @@ fn least_recently_used_goes_first() {
     let Some(mut fx) = Fixture::new("evict-lru") else { return };
     // Room for three 1 MB files (evicts down to 90%, i.e. 3.15 MB).
     fx.start_with(&["--max-local", "3.5M", "--evict-interval", "1", "--promote-after", "0"]);
-    let data: HashMap<&str, Vec<u8>> = ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| (*n, content(10 + i as u64, MB))).collect();
+    let data: HashMap<&str, Vec<u8>> =
+        ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| (*n, content(10 + i as u64, MB))).collect();
     for n in ["a", "b", "c"] {
         fs::write(fx.mnt.join(n), &data[n]).unwrap();
         on_drive(&fx, n, &data[n]);
@@ -189,7 +194,8 @@ fn eviction_while_drive_is_yanked() {
     let seed = seed_from_env("EXTSTORE_EVICT_SEED");
     let done: Written = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (ok, missing, yanks) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (ok, missing, yanks) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let mnt = fx.mnt.clone();
 
     let toggler = {
@@ -239,12 +245,18 @@ fn eviction_while_drive_is_yanked() {
                     let Some((name, data)) = pick else { continue };
                     match fs::read(mnt.join(&name)) {
                         Ok(got) => {
-                            assert!(got == data, "seed {seed}: {name} content differs ({} vs {} bytes)", got.len(), data.len());
+                            assert!(
+                                got == data,
+                                "seed {seed}: {name} content differs ({} vs {} bytes)",
+                                got.len(),
+                                data.len()
+                            );
                             ok.fetch_add(1, Ordering::Relaxed);
                         }
                         // Evicted, and the drive is gone (or going).
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                            || matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::ENXIO)) =>
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                || matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::ENXIO)) =>
                         {
                             missing.fetch_add(1, Ordering::Relaxed);
                         }
@@ -285,7 +297,11 @@ fn eviction_while_drive_is_yanked() {
     for (n, d) in &files {
         assert!(fs::read(fx.mnt.join(n)).unwrap() == *d, "{n} after the run");
     }
-    assert!(wait_for(WRITEBACK, || fx.local_usage().0 <= 512 << 10), "under the limit at the end: {}", fx.local_usage().0);
+    assert!(
+        wait_for(WRITEBACK, || fx.local_usage().0 <= 512 << 10),
+        "under the limit at the end: {}",
+        fx.local_usage().0
+    );
     assert!(fx.stop());
 }
 
@@ -328,15 +344,16 @@ fn readers_and_writers_under_a_small_limit() {
                 while !stop.load(Ordering::Relaxed) {
                     let pick = {
                         let d = done.lock().unwrap();
-                        if d.is_empty() {
-                            None
-                        } else {
-                            Some(d[rng.below(d.len())].clone())
-                        }
+                        if d.is_empty() { None } else { Some(d[rng.below(d.len())].clone()) }
                     };
                     if let Some((name, data)) = pick {
                         let got = fs::read(mnt.join(&name)).unwrap_or_else(|e| panic!("seed {seed}: read {name}: {e}"));
-                        assert!(got == data, "seed {seed}: {name} content differs ({} vs {} bytes)", got.len(), data.len());
+                        assert!(
+                            got == data,
+                            "seed {seed}: {name} content differs ({} vs {} bytes)",
+                            got.len(),
+                            data.len()
+                        );
                         reads.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -355,7 +372,11 @@ fn readers_and_writers_under_a_small_limit() {
     for (n, d) in &files {
         on_drive(&fx, n, d);
     }
-    assert!(wait_for(WRITEBACK, || fx.local_usage().0 <= MB as u64), "under the limit at the end: {:?}", fx.local_usage().0);
+    assert!(
+        wait_for(WRITEBACK, || fx.local_usage().0 <= MB as u64),
+        "under the limit at the end: {:?}",
+        fx.local_usage().0
+    );
     for (n, d) in &files {
         assert!(fs::read(fx.mnt.join(n)).unwrap() == *d, "{n} after the run");
     }

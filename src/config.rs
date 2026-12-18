@@ -6,9 +6,7 @@ use std::path::{Component, Path, PathBuf};
 /// Suffixes are binary (K = 1024).
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let num: f64 = num.parse().map_err(|_| format!("invalid size '{s}'"))?;
     let mult: u64 = match unit.trim().to_ascii_uppercase().trim_end_matches("IB").trim_end_matches('B') {
@@ -58,9 +56,7 @@ pub fn derive_name(mountpoint: &Path, home: &Path) -> String {
         })
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-                .collect()
+            s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
         })
         .collect();
     if parts.is_empty() { "home".to_string() } else { parts.join("-") }

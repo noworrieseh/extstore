@@ -306,11 +306,7 @@ pub struct PinsArgs {
 pub fn exclude_from_backups(dir: &Path) {
     let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return };
     if let Err(e) = darwin::exclude_from_backups(&c) {
-        log::warn!(
-            "cannot exclude {} from Time Machine: {}",
-            dir.display(),
-            std::io::Error::from_raw_os_error(e)
-        );
+        log::warn!("cannot exclude {} from Time Machine: {}", dir.display(), std::io::Error::from_raw_os_error(e));
     }
 }
 
@@ -422,12 +418,7 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     if let Err(e) = commands::write_mount_info(&p, &cli) {
         return fail(format!("writing state: {e}"));
     }
-    log::info!(
-        "mount '{name}' at {} (local {}, state {})",
-        mountpoint.display(),
-        p.local.display(),
-        p.state.display()
-    );
+    log::info!("mount '{name}' at {} (local {}, state {})", mountpoint.display(), p.local.display(), p.state.display());
 
     if cli.max_local.is_some() && cli.external.is_none() {
         return fail_config("--max-local needs --external (evicted files must have somewhere to live)");
@@ -437,19 +428,20 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     {
         return fail(format!("supervisor socket: {e}"));
     }
-    let cache = lru::Cache::new(
-        cli.max_local,
-        std::time::Duration::from_secs(cli.evict_interval.max(1)),
-        cli.promote_after,
-    );
+    let cache =
+        lru::Cache::new(cli.max_local, std::time::Duration::from_secs(cli.evict_interval.max(1)), cli.promote_after);
     let pins = pins::Pins::open(&p.state, cli.min_free);
-    let fs_state = match fs::ExtStore::new(&p.local, cli.external.as_deref(), cli.external_uuid, &p.state, cache, pins) {
+    let fs_state = match fs::ExtStore::new(&p.local, cli.external.as_deref(), cli.external_uuid, &p.state, cache, pins)
+    {
         Ok(s) => s,
         Err(e) => return fail_config(format!("local dir {}: {e}", p.local.display())),
     };
     if non_empty {
         match commands::adopt_into_local(&mountpoint, &p.local, fs_state.journal.as_ref()) {
-            Ok(n) => log::info!("moved {n} entries written to {} while it was not mounted into the internal copy", mountpoint.display()),
+            Ok(n) => log::info!(
+                "moved {n} entries written to {} while it was not mounted into the internal copy",
+                mountpoint.display()
+            ),
             Err(e) => return fail(format!("moving stray files out of {}: {e}", mountpoint.display())),
         }
     }
@@ -484,8 +476,7 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     unsafe { libc::umask(0) };
 
     let ops = ops::operations();
-    let rc = unsafe {
-        fuse_sys::extstore_fuse_main((argv.len() - 1) as _, argv.as_mut_ptr(), &ops, std::ptr::null_mut())
-    };
+    let rc =
+        unsafe { fuse_sys::extstore_fuse_main((argv.len() - 1) as _, argv.as_mut_ptr(), &ops, std::ptr::null_mut()) };
     if rc == 0 { ExitCode::SUCCESS } else { ExitCode::from(rc.clamp(1, 255) as u8) }
 }
