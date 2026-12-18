@@ -6,7 +6,7 @@
 # Usage:
 #   curl -fsSL https://noworrieseh.github.io/extstore/install | sh
 #   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --prefix /usr/local
-#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --version 0.1.0
+#   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --version 0.2.0
 #   curl -fsSL https://noworrieseh.github.io/extstore/install | sh -s -- --uninstall
 #
 # Installs PREFIX/bin/extstore (PREFIX defaults to ~/.local). The binary is
