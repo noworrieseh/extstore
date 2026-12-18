@@ -10,150 +10,12 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::path::PathBuf;
+use std::process::Command;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{BIN, Fixture, is_mounted, wait_for, write};
-
-struct Daemon {
-    child: Option<Child>,
-    support: PathBuf,
-    home: PathBuf,
-    stderr: PathBuf,
-}
-
-fn support(fx: &Fixture) -> PathBuf {
-    fx.home.join("Library/Application Support/extstore")
-}
-
-/// A mount named `name` with everything under the fixture root.
-fn mount_toml(fx: &Fixture, name: &str, extra: &str) -> String {
-    let r = &fx.root;
-    for d in [r.join(format!("mnt-{name}")), fx.drive.join(name)] {
-        fs::create_dir_all(d).unwrap();
-    }
-    format!(
-        "[[mount]]\nname = \"{name}\"\nmountpoint = \"{mp}\"\nlocal = \"{l}\"\nstate = \"{s}\"\nexternal = \"{e}\"\n{extra}\n",
-        mp = r.join(format!("mnt-{name}")).display(),
-        l = r.join(name).join("local").display(),
-        s = r.join(name).join("state").display(),
-        e = fx.drive.join(name).display(),
-    )
-}
-
-fn mnt(fx: &Fixture, name: &str) -> PathBuf {
-    fx.root.join(format!("mnt-{name}"))
-}
-
-fn child_log(fx: &Fixture, name: &str) -> String {
-    fs::read_to_string(fx.root.join(name).join("state/extstore.log")).unwrap_or_default()
-}
-
-fn mounted(p: &Path) -> bool {
-    is_mounted(p) && fs::read_dir(p).is_ok()
-}
-
-impl Daemon {
-    fn start(fx: &Fixture, config: &str, rust_log: &str) -> Daemon {
-        let support = support(fx);
-        fs::create_dir_all(&support).unwrap();
-        fs::write(support.join("config.toml"), config).unwrap();
-        Self::spawn(fx, rust_log)
-    }
-
-    /// Start with whatever config is (or is not) there.
-    fn spawn(fx: &Fixture, rust_log: &str) -> Daemon {
-        let stderr = fx.root.join("daemon.stderr");
-        let f = fs::OpenOptions::new().create(true).append(true).open(&stderr).unwrap();
-        let child = Command::new(BIN)
-            .arg("daemon")
-            .env("HOME", &fx.home)
-            .env("RUST_LOG", rust_log)
-            .stdout(f.try_clone().unwrap())
-            .stderr(f)
-            .spawn()
-            .expect("spawn extstore daemon");
-        Daemon { child: Some(child), support: support(fx), home: fx.home.clone(), stderr }
-    }
-
-    fn log(&self) -> String {
-        let mut s = fs::read_to_string(self.support.join("supervisor.log")).unwrap_or_default();
-        s.push_str(&fs::read_to_string(&self.stderr).unwrap_or_default());
-        s
-    }
-
-    fn count(&self, needle: &str) -> usize {
-        self.log().matches(needle).count()
-    }
-
-    fn wait_count(&self, needle: &str, n: usize) {
-        assert!(
-            wait_for(Duration::from_secs(30), || self.count(needle) >= n),
-            "{needle:?} not logged {n} time(s):\n{}",
-            self.log()
-        );
-    }
-
-    /// The pid of the latest start of `name`.
-    fn pid_of(&self, name: &str) -> i32 {
-        let needle = format!("started '{name}' (pid ");
-        let log = self.log();
-        let at = log.rfind(&needle).unwrap_or_else(|| panic!("'{name}' never started:\n{log}")) + needle.len();
-        log[at..].split(')').next().unwrap().parse().unwrap()
-    }
-
-    fn signal(&self, sig: i32) {
-        let c = self.child.as_ref().expect("running");
-        unsafe { libc::kill(c.id() as i32, sig) };
-    }
-
-    fn wait(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let c = self.child.as_mut()?;
-        let t0 = Instant::now();
-        while t0.elapsed() < timeout {
-            if let Ok(Some(s)) = c.try_wait() {
-                self.child = None;
-                return Some(s);
-            }
-            sleep(Duration::from_millis(50));
-        }
-        None
-    }
-
-    fn term(&mut self) -> ExitStatus {
-        self.signal(libc::SIGTERM);
-        self.wait(Duration::from_secs(40)).unwrap_or_else(|| panic!("supervisor did not exit:\n{}", self.log()))
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            self.signal(libc::SIGTERM);
-            if self.wait(Duration::from_secs(40)).is_none()
-                && let Some(mut c) = self.child.take()
-            {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-        let _ = &self.home;
-    }
-}
-
-fn wait_mounted(d: &Daemon, p: &Path) {
-    assert!(wait_for(Duration::from_secs(30), || mounted(p)), "{} not mounted:\n{}", p.display(), d.log());
-}
-
-fn wait_unmounted(d: &Daemon, p: &Path) {
-    assert!(wait_for(Duration::from_secs(30), || !is_mounted(p)), "{} still mounted:\n{}", p.display(), d.log());
-}
-
-fn pid_alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
-}
+use common::{BIN, Daemon, Fixture, child_log, is_mounted, mnt, mount_toml, pid_alive, support, wait_for, wait_mounted, wait_unmounted, write};
 
 #[test]
 fn two_mounts_run_and_stop_on_sigterm() {
@@ -210,6 +72,7 @@ fn crash_loop_marks_the_mount_failed() {
     let cfg = mount_toml(&fx, "a", "crash_loop_limit = 2\ncrash_loop_window = \"1m\"") + &mount_toml(&fx, "b", "");
     let d = Daemon::start(&fx, &cfg, "info");
     d.wait_count("'a' is mounted at", 1);
+    wait_mounted(&d, &mnt(&fx, "b"));
 
     unsafe { libc::kill(d.pid_of("a"), libc::SIGKILL) };
     d.wait_count("'a' is mounted at", 2);
@@ -219,7 +82,7 @@ fn crash_loop_marks_the_mount_failed() {
     // Not started again, and b carries on.
     sleep(Duration::from_secs(3));
     assert_eq!(d.count("started 'a'"), 2, "{}", d.log());
-    assert!(mounted(&mnt(&fx, "b")));
+    wait_mounted(&d, &mnt(&fx, "b"));
 }
 
 #[test]

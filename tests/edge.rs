@@ -61,10 +61,12 @@ fn setup_refuses_to_move_contents_across_volumes() {
     write(mp.join("keep.txt"), "keep");
     let ext = fx.drive.join("ext");
     fs::create_dir_all(&ext).unwrap();
-    let out = fx.cli(&["setup", "--no-load", "--external", ext.to_str().unwrap(), mp.to_str().unwrap()]);
+    let out = fx.cli(&["add", "--no-start", "--external", ext.to_str().unwrap(), mp.to_str().unwrap()]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("different volumes"), "{err}");
     assert_eq!(fs::read_to_string(mp.join("keep.txt")).unwrap(), "keep", "nothing moved");
+    let config = fx.home.join("Library/Application Support/extstore/config.toml");
+    assert!(fs::read_to_string(config).unwrap_or_default().is_empty(), "not added to the config");
 }
 
 #[test]

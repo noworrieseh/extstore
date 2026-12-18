@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use crate::commands::{self, MountState};
 use crate::pins::{self, Added, Removed, Set};
 use crate::union::COPYUP_PREFIX;
-use crate::{PinArgs, PinsArgs, agent, config};
+use crate::{PinArgs, PinsArgs, config};
 
 /// A mount as the commands see it, from its state folder.
 pub struct MountRef {
@@ -78,15 +78,10 @@ pub fn known_mounts(home: &Path) -> Vec<MountRef> {
             states.push(e.path().join("state"));
         }
     }
-    if let Ok(rd) = std::fs::read_dir(home.join("Library/LaunchAgents")) {
-        for e in rd.flatten() {
-            let f = e.file_name().to_string_lossy().into_owned();
-            if f.starts_with("local.extstore.")
-                && f.ends_with(".plist")
-                && let Ok(args) = agent::read_args(&e.path())
-            {
-                states.push(commands::resolve_from_args(home, &args).state);
-            }
+    // Mounts in the config whose state folder is elsewhere.
+    if let Ok(cfg) = crate::conf::Config::load_default(home) {
+        for m in &cfg.mounts {
+            states.push(m.state_dir(home));
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -130,7 +125,7 @@ fn locate(home: &Path, path: &Path, state: Option<&Path>) -> Result<(MountRef, V
             .into_iter()
             .filter(|m| abs.starts_with(&m.mountpoint))
             .max_by_key(|m| m.mountpoint.as_os_str().len())
-            .ok_or("not inside an extstore mount (use --state for a mount that has no agent and is not in the default location)")?,
+            .ok_or("not inside an extstore mount (use --state for a mount that is not in the config and not in the default location)")?,
     };
     let rest = abs.strip_prefix(&m.mountpoint).map_err(|_| format!("not inside {}", m.mountpoint.display()))?;
     let mut rel = Vec::new();

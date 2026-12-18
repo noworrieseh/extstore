@@ -392,12 +392,12 @@ fn listing_several_mounts_a_folder_and_status() {
     let ext = fx.ext();
     fx.start_at(&mp, &["--external", s(&ext)], &[("HOME", &home)], &log);
 
-    // A second mount, set up (with an agent) but not running.
+    // A second mount, in the config but not running.
     let other = home.join("other");
     let ext2 = fx.drive.join("other");
     fs::create_dir_all(&other).unwrap();
     fs::create_dir_all(&ext2).unwrap();
-    let o = fx.cli(&["setup", "--no-load", "--external", s(&ext2), s(&other)]);
+    let o = fx.cli(&["add", "--no-start", "--external", s(&ext2), s(&other)]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 
     for p in [mp.join("a/x"), mp.join("b"), other.join("y")] {

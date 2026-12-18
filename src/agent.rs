@@ -1,5 +1,9 @@
 //! LaunchAgent that mounts at login: `~/Library/LaunchAgents/local.extstore.<name>.plist`.
 //!
+//! Unused until milestone 11, when `extstore setup` installs the single
+//! agent (`local.extstore`, running `extstore daemon`).
+#![allow(dead_code)]
+//!
 //! The agent runs the same `extstore` binary in the foreground with the
 //! options given to `extstore setup`. launchd restarts it if it crashes, but
 //! not after a clean exit (e.g. `umount`), and logs go to

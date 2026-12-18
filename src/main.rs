@@ -3,6 +3,7 @@ mod agent;
 mod commands;
 mod conf;
 mod config;
+mod control;
 mod daemon;
 mod darwin;
 mod external;
@@ -12,10 +13,12 @@ mod handle;
 mod journal;
 mod logfile;
 mod lru;
+mod manage;
 mod ops;
 mod pincmd;
 mod pins;
 mod protocol;
+mod restore;
 mod supervised;
 mod union;
 mod writeback;
@@ -54,12 +57,21 @@ struct Cli {
 enum Cmd {
     /// Mount (the same as giving no subcommand).
     Mount(MountArgs),
-    /// Take over a folder: move its contents into the internal copy and
-    /// install a LaunchAgent that mounts it at login.
-    Setup(SetupArgs),
-    /// Unmount and uninstall a mount's LaunchAgent (data is left in place).
+    /// Take over a folder: move its contents into the internal copy, add it
+    /// to config.toml and, if the supervisor is running, mount it.
+    #[command(alias = "setup")]
+    Add(AddArgs),
+    /// Stop a mount and take it out of the config. By default its data is
+    /// moved back into the mount point (internal copy plus everything only
+    /// on the drive), so the folder is as it was before `add`.
     Remove(RemoveArgs),
-    /// Show installed mounts and their state.
+    /// Start a mount (and enable it in the config).
+    Start(NameArgs),
+    /// Stop a mount (and disable it in the config until `start`).
+    Stop(StopArgs),
+    /// Stop and start a mount, e.g. to run a newly installed binary.
+    Restart(NameArgs),
+    /// Show the configured mounts and their state.
     Status(StatusArgs),
     /// Always keep files or folders on the internal drive (the same as
     /// `xattr -w org.extstore.pinned 1 PATH`). A pinned folder covers
@@ -156,13 +168,13 @@ impl MountArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct SetupArgs {
+pub struct AddArgs {
     #[command(flatten)]
     pub mount: MountArgs,
 
-    /// Write the LaunchAgent but do not start it.
+    /// Add it to the config but do not mount it now.
     #[arg(long)]
-    pub no_load: bool,
+    pub no_start: bool,
 }
 
 #[derive(Args, Debug)]
@@ -170,15 +182,40 @@ pub struct RemoveArgs {
     /// Name of the mount (see `extstore status`).
     pub name: String,
 
-    /// Do not call launchctl (only unmount and delete the agent file).
+    /// Leave the data where it is (internal copy and drive folder) and the
+    /// mount point empty, instead of moving it back.
     #[arg(long)]
-    pub no_load: bool,
+    pub keep_data: bool,
+
+    /// After moving the data back, delete the mount's folder on the drive.
+    #[arg(long)]
+    pub delete_external: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NameArgs {
+    /// Name of the mount (see `extstore status`).
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct StopArgs {
+    /// Name of the mount (see `extstore status`).
+    pub name: String,
+
+    /// Stop even if files are open in it (they will fail).
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
     /// Only this mount.
     pub name: Option<String>,
+
+    /// Print JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -188,7 +225,7 @@ pub struct PinArgs {
     pub paths: Vec<PathBuf>,
 
     /// State folder of the mount, if it is not in the default location and
-    /// has no agent.
+    /// is not in the config.
     #[arg(long, value_name = "DIR")]
     pub state: Option<PathBuf>,
 }
@@ -200,7 +237,7 @@ pub struct PinsArgs {
     pub target: Option<String>,
 
     /// State folder of the mount, if it is not in the default location and
-    /// has no agent.
+    /// is not in the config.
     #[arg(long, value_name = "DIR")]
     pub state: Option<PathBuf>,
 
@@ -245,9 +282,12 @@ fn main() -> ExitCode {
         Some(Cmd::Daemon(_)) => unreachable!(),
         None => run_mount(cli.mount),
         Some(Cmd::Mount(a)) => run_mount(a),
-        Some(Cmd::Setup(a)) => commands::setup(a),
-        Some(Cmd::Remove(a)) => commands::remove(a),
-        Some(Cmd::Status(a)) => commands::status(a),
+        Some(Cmd::Add(a)) => manage::add(a),
+        Some(Cmd::Remove(a)) => manage::remove(a),
+        Some(Cmd::Start(a)) => manage::start(a),
+        Some(Cmd::Stop(a)) => manage::stop(a),
+        Some(Cmd::Restart(a)) => manage::restart(a),
+        Some(Cmd::Status(a)) => manage::status(a),
         Some(Cmd::Pin(a)) => pincmd::pin(a, true),
         Some(Cmd::Unpin(a)) => pincmd::pin(a, false),
         Some(Cmd::Pins(a)) => pincmd::pins(a),

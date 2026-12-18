@@ -1,13 +1,15 @@
 //! `extstore daemon`: the supervisor. Runs every enabled mount in
 //! `config.toml` as a child process (`extstore mount -f`), restarts children
-//! that crash, and stops them all on SIGTERM.
+//! that crash, answers the CLI on `control.sock` (`control.rs`), and stops
+//! every child on SIGTERM.
 //!
 //! One `kqueue` loop, on the main thread, reacts to everything: signals,
-//! child exits, messages on each child's socket (`protocol.rs`), and a
-//! 250 ms tick for deadlines (back-off, start timeout, stop escalation).
-//! Children's stdout/stderr go to the log thread (`logfile::LogPump`),
-//! which appends them to `state/extstore.log`; the supervisor's own log is
-//! `supervisor.log` next to `config.toml`. Both rotate by size.
+//! child exits, messages on each child's socket (`protocol.rs`), control
+//! connections, and a 250 ms tick for deadlines (back-off, start timeout,
+//! stop escalation). Children's stdout/stderr go to the log thread
+//! (`logfile::LogPump`), which appends them to `state/extstore.log`; the
+//! supervisor's own log is `supervisor.log` next to `config.toml`. Both
+//! rotate by size.
 //!
 //! Restart policy, by how a child exited:
 //!
@@ -18,10 +20,10 @@
 //! | 75 (`EX_TEMPFAIL`) | retried with back-off |
 //! | anything else, or a signal | crash: restarted with back-off (1 s doubling, capped at `restart_backoff_max`, reset after 10 min up); `crash_loop_limit` crashes within `crash_loop_window` mark it `failed` |
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -29,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conf::{self, Config, MountConf};
+use crate::control::{self, MountStatus, Reply, Request};
 use crate::logfile::{self, LogPump, RotatingFile, SharedLog};
 use crate::protocol::{self, EXIT_CONFIG, EXIT_TEMPFAIL, FD_ENV, FromChild, ToChild};
 use crate::{DaemonArgs, commands, config};
@@ -45,7 +48,7 @@ const TICK_MS: isize = 250;
 const SUPERVISOR_LOG: &str = "supervisor.log";
 const LOCK_FILE: &str = "supervisor.lock";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum State {
     /// Start (again) at this time.
     Waiting(Instant),
@@ -53,9 +56,26 @@ enum State {
     Running,
     Stopping,
     Stopped,
-    /// With the reason (`extstore status` will show it).
-    #[allow(dead_code)]
     Failed(String),
+}
+
+/// Why a child is being stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StopMode {
+    /// The supervisor is shutting down: escalate, never give up.
+    Shutdown,
+    /// `extstore stop`: a busy child stays up unless forced.
+    User { force: bool },
+    /// `extstore restart`: start again once it has exited.
+    Restart,
+}
+
+/// A control client waiting for something to happen to a mount.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wait {
+    Start,
+    Stop,
+    Drain,
 }
 
 struct Proc {
@@ -65,6 +85,7 @@ struct Proc {
     buf: Vec<u8>,
     started: Instant,
     stop_sent: Option<Instant>,
+    stop_mode: Option<StopMode>,
     termed: bool,
 }
 
@@ -75,16 +96,43 @@ struct Kid {
     crashes: VecDeque<Instant>,
     backoff: Duration,
     drive: Option<bool>,
+    stats: Option<(u64, Option<u64>)>,
+    waiters: Vec<(u64, Wait)>,
+}
+
+impl Kid {
+    fn new(conf: MountConf, state: State) -> Kid {
+        Kid {
+            conf,
+            state,
+            proc: None,
+            crashes: VecDeque::new(),
+            backoff: Duration::from_secs(1),
+            drive: None,
+            stats: None,
+            waiters: Vec::new(),
+        }
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    buf: Vec<u8>,
 }
 
 struct Supervisor {
     home: PathBuf,
     exe: PathBuf,
+    config_file: PathBuf,
     kq: OwnedFd,
     pump: LogPump,
     log_max: u64,
     log_keep: u32,
     kids: Vec<Kid>,
+    listener: UnixListener,
+    socket_path: PathBuf,
+    clients: HashMap<u64, Client>,
+    next_client: u64,
     shutting_down: bool,
 }
 
@@ -97,6 +145,14 @@ fn kev(ident: usize, filter: i16, flags: u16, fflags: u32, data: isize) -> libc:
 fn kq_change(kq: &OwnedFd, ev: libc::kevent) -> io::Result<()> {
     let r = unsafe { libc::kevent(kq.as_raw_fd(), &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn watch_read(kq: &OwnedFd, fd: RawFd) -> io::Result<()> {
+    kq_change(kq, kev(fd as usize, libc::EVFILT_READ, libc::EV_ADD, 0, 0))
+}
+
+fn unwatch_read(kq: &OwnedFd, fd: RawFd) {
+    let _ = kq_change(kq, kev(fd as usize, libc::EVFILT_READ, libc::EV_DELETE, 0, 0));
 }
 
 fn new_kqueue() -> io::Result<OwnedFd> {
@@ -126,6 +182,17 @@ fn lock(path: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(Some(f))
 }
 
+/// The control socket, readable and writable by us only. We hold the
+/// supervisor lock, so a socket file already there is stale.
+fn listen(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let l = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
 pub fn run(args: DaemonArgs) -> ExitCode {
     let home = match commands::home() {
         Ok(h) => h,
@@ -140,15 +207,10 @@ pub fn run(args: DaemonArgs) -> ExitCode {
         Ok(None) => return fail(EXIT_TEMPFAIL, "another supervisor is already running"),
         Err(e) => return fail(1, format!("{}: {e}", root.join(LOCK_FILE).display())),
     };
-    let config_file = args.config.clone().unwrap_or_else(|| root.join(conf::FILE_NAME));
-    let cfg = if config_file.exists() {
-        match Config::load(&config_file, &home) {
-            Ok(c) => c,
-            Err(e) => return fail(EXIT_CONFIG, e),
-        }
-    } else {
-        // Nothing configured yet: run with no mounts.
-        Config::parse("", &home).expect("empty config parses")
+    let config_file = args.config.clone().unwrap_or_else(|| conf::path_in(&home));
+    let cfg = match load_config(&config_file, &home) {
+        Ok(c) => c,
+        Err(e) => return fail(EXIT_CONFIG, e),
     };
 
     // Our own log, rotated like the children's.
@@ -184,6 +246,14 @@ pub fn run(args: DaemonArgs) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(1, format!("log thread: {e}")),
     };
+    let socket_path = control::socket_path(&home);
+    let listener = match listen(&socket_path) {
+        Ok(l) => l,
+        Err(e) => return fail(1, format!("{}: {e}", socket_path.display())),
+    };
+    if let Err(e) = watch_read(&kq, listener.as_raw_fd()) {
+        return fail(1, format!("kqueue: {e}"));
+    }
 
     log::info!(
         "supervisor started (pid {}), config {}, {} mount(s)",
@@ -195,28 +265,48 @@ pub fn run(args: DaemonArgs) -> ExitCode {
     let kids = cfg
         .mounts
         .iter()
-        .map(|m| Kid {
-            conf: m.clone(),
-            state: if m.enabled { State::Waiting(now) } else { State::Stopped },
-            proc: None,
-            crashes: VecDeque::new(),
-            backoff: Duration::from_secs(1),
-            drive: None,
+        .map(|m| {
+            let state = if m.removing {
+                State::Failed("being removed (`extstore remove` did not finish)".into())
+            } else if m.enabled {
+                State::Waiting(now)
+            } else {
+                State::Stopped
+            };
+            Kid::new(m.clone(), state)
         })
         .collect();
     let mut sup = Supervisor {
         home,
         exe,
+        config_file,
         kq,
         pump,
         log_max: cfg.log_max_size,
         log_keep: cfg.log_keep,
         kids,
+        listener,
+        socket_path,
+        clients: HashMap::new(),
+        next_client: 1,
         shutting_down: false,
     };
     sup.run_loop();
+    let _ = std::fs::remove_file(&sup.socket_path);
     log::info!("all mounts stopped; supervisor exiting");
     ExitCode::SUCCESS
+}
+
+fn load_config(file: &Path, home: &Path) -> Result<Config, String> {
+    if file.exists() { Config::load(file, home) } else { Config::parse("", home) }
+}
+
+fn describe(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (None, Some(s)) => format!("signal {s}"),
+        _ => "unknown status".into(),
+    }
 }
 
 // ------------------------------------------------------------------ loop
@@ -260,7 +350,7 @@ impl Supervisor {
                     log::info!("signal {sig}: stopping every mount");
                     self.shutting_down = true;
                     for i in 0..self.kids.len() {
-                        self.stop(i);
+                        self.stop(i, StopMode::Shutdown);
                     }
                 }
             }
@@ -287,7 +377,8 @@ impl Supervisor {
                     p.stop_sent.get_or_insert(now);
                 }
             }
-            // Escalate a stop that is taking too long.
+            // Escalate a stop that is taking too long. A user's unforced
+            // stop of a busy mount was already called off (see `message`).
             let k = &mut self.kids[i];
             if let Some(p) = &mut k.proc
                 && let Some(t) = p.stop_sent
@@ -318,6 +409,7 @@ impl Supervisor {
             Err(e) => {
                 log::error!("cannot start '{name}': {e}");
                 self.after_crash(i, Duration::ZERO);
+                self.resolve_start_failure(i, &format!("cannot start: {e}"));
             }
         }
     }
@@ -357,7 +449,7 @@ impl Supervisor {
             log::warn!("cannot log '{}' to {}: {e}", conf.name, log.display());
         }
         ours.set_nonblocking(true)?;
-        kq_change(&self.kq, kev(ours.as_raw_fd() as usize, libc::EVFILT_READ, libc::EV_ADD, 0, 0))?;
+        watch_read(&self.kq, ours.as_raw_fd())?;
         // If it already exited, the tick's reap catches it.
         let _ = kq_change(
             &self.kq,
@@ -370,18 +462,27 @@ impl Supervisor {
             buf: Vec::new(),
             started: Instant::now(),
             stop_sent: None,
+            stop_mode: None,
             termed: false,
         })
     }
 
     /// Ask child `i` to stop (or forget a pending start).
-    fn stop(&mut self, i: usize) {
+    fn stop(&mut self, i: usize, mode: StopMode) {
         let k = &mut self.kids[i];
         match &mut k.proc {
             Some(p) => {
+                // A shutdown overrides whatever stop was under way.
+                if p.stop_mode != Some(StopMode::Shutdown) {
+                    p.stop_mode = Some(mode);
+                }
                 if p.stop_sent.is_none() {
                     send(p, &ToChild::Stop);
                     p.stop_sent = Some(Instant::now());
+                }
+                if mode == (StopMode::User { force: true }) && !p.termed {
+                    signal_child(&p.child, libc::SIGTERM);
+                    p.termed = true;
                 }
                 k.state = State::Stopping;
             }
@@ -402,40 +503,84 @@ impl Supervisor {
             };
             self.drain_socket(i);
             let p = self.kids[i].proc.take().expect("checked above");
-            let ran = p.started.elapsed();
-            self.exited(i, status, ran, p.stop_sent.is_some());
+            self.exited(i, status, p.started.elapsed(), p.stop_mode);
         }
     }
 
-    fn exited(&mut self, i: usize, status: ExitStatus, ran: Duration, asked_to_stop: bool) {
+    fn exited(&mut self, i: usize, status: ExitStatus, ran: Duration, stop_mode: Option<StopMode>) {
         let name = self.kids[i].conf.name.clone();
-        let how = match (status.code(), status.signal()) {
-            (Some(c), _) => format!("exit {c}"),
-            (None, Some(s)) => format!("signal {s}"),
-            _ => "unknown status".into(),
-        };
+        let how = describe(status);
         log::info!("'{name}' exited ({how}) after {}s", ran.as_secs());
-        let k = &mut self.kids[i];
-        if self.shutting_down || (asked_to_stop && matches!(k.state, State::Stopping)) {
-            k.state = State::Stopped;
-            return;
+        self.kids[i].drive = None;
+        self.kids[i].stats = None;
+
+        if self.shutting_down || matches!(stop_mode, Some(StopMode::User { .. } | StopMode::Shutdown)) {
+            self.kids[i].state = State::Stopped;
+        } else if stop_mode == Some(StopMode::Restart) {
+            self.restart_now(i);
+        } else {
+            let k = &mut self.kids[i];
+            match status.code() {
+                Some(0) => {
+                    log::info!("'{name}' was unmounted; leaving it stopped");
+                    k.state = State::Stopped;
+                }
+                Some(c) if c == EXIT_CONFIG as i32 => {
+                    let why = format!(
+                        "cannot start as configured (exit {c}); see {}",
+                        k.conf.state_dir(&self.home).join("extstore.log").display()
+                    );
+                    log::error!("'{name}' failed: {why}");
+                    k.state = State::Failed(why);
+                }
+                Some(c) if c == EXIT_TEMPFAIL as i32 => {
+                    let d = next_backoff(k);
+                    log::info!("'{name}' cannot start yet; retrying in {}s", d.as_secs());
+                    k.state = State::Waiting(Instant::now() + d);
+                }
+                _ => self.after_crash(i, ran),
+            }
         }
-        match status.code() {
-            Some(0) => {
-                log::info!("'{name}' was unmounted; leaving it stopped");
-                k.state = State::Stopped;
+
+        // Tell whoever is waiting.
+        let waiters = std::mem::take(&mut self.kids[i].waiters);
+        let mut keep = Vec::new();
+        for (cid, w) in waiters {
+            match (w, &self.kids[i].state) {
+                (Wait::Stop, _) => self.reply(cid, &Reply::Ok),
+                (Wait::Drain, _) => self.reply(cid, &Reply::Error { message: format!("'{name}' exited ({how})") }),
+                // Restarting: still waiting for it to come up.
+                (Wait::Start, State::Waiting(_)) if stop_mode == Some(StopMode::Restart) => keep.push((cid, w)),
+                (Wait::Start, State::Failed(why)) => self.reply(cid, &Reply::Error { message: why.clone() }),
+                (Wait::Start, State::Waiting(at)) => {
+                    let secs = at.saturating_duration_since(Instant::now()).as_secs();
+                    self.reply(cid, &Reply::Error { message: format!("'{name}' exited ({how}); retrying in {secs}s") })
+                }
+                (Wait::Start, _) => self.reply(cid, &Reply::Error { message: format!("'{name}' exited ({how})") }),
             }
-            Some(c) if c == EXIT_CONFIG as i32 => {
-                let why = format!("cannot start as configured (exit {c}); see {}", k.conf.state_dir(&self.home).join("extstore.log").display());
-                log::error!("'{name}' failed: {why}");
-                k.state = State::Failed(why);
+        }
+        self.kids[i].waiters.extend(keep);
+    }
+
+    /// Re-read child `i`'s entry and start it at once.
+    fn restart_now(&mut self, i: usize) {
+        let name = self.kids[i].conf.name.clone();
+        match load_config(&self.config_file, &self.home).map(|c| c.mount(&name).cloned()) {
+            Ok(Some(c)) if !c.removing => {
+                let k = &mut self.kids[i];
+                k.conf = c;
+                k.crashes.clear();
+                k.backoff = Duration::from_secs(1);
+                k.state = State::Waiting(Instant::now());
             }
-            Some(c) if c == EXIT_TEMPFAIL as i32 => {
-                let d = next_backoff(k);
-                log::info!("'{name}' cannot start yet; retrying in {}s", d.as_secs());
-                k.state = State::Waiting(Instant::now() + d);
+            Ok(_) => {
+                log::warn!("'{name}' is no longer in the config; not restarting it");
+                self.kids[i].state = State::Stopped;
             }
-            _ => self.after_crash(i, ran),
+            Err(e) => {
+                log::error!("not restarting '{name}': {e}");
+                self.kids[i].state = State::Failed(e);
+            }
         }
     }
 
@@ -467,17 +612,28 @@ impl Supervisor {
         k.state = State::Waiting(now + d);
     }
 
-    fn kid_by_fd(&self, fd: RawFd) -> Option<usize> {
-        self.kids.iter().position(|k| k.proc.as_ref().is_some_and(|p| p.sock_open && p.sock.as_raw_fd() == fd))
-    }
-
-    fn readable(&mut self, fd: RawFd) {
-        if let Some(i) = self.kid_by_fd(fd) {
-            self.drain_socket(i);
+    fn resolve_start_failure(&mut self, i: usize, why: &str) {
+        let waiters = std::mem::take(&mut self.kids[i].waiters);
+        for (cid, w) in waiters {
+            if w == Wait::Start {
+                self.reply(cid, &Reply::Error { message: why.to_string() });
+            } else {
+                self.kids[i].waiters.push((cid, w));
+            }
         }
     }
 
-    /// Read and handle everything the child has sent.
+    fn readable(&mut self, fd: RawFd) {
+        if fd == self.listener.as_raw_fd() {
+            self.accept();
+        } else if let Some(i) = self.kids.iter().position(|k| k.proc.as_ref().is_some_and(|p| p.sock_open && p.sock.as_raw_fd() == fd)) {
+            self.drain_socket(i);
+        } else if let Some(cid) = self.clients.iter().find(|(_, c)| c.stream.as_raw_fd() == fd).map(|(id, _)| *id) {
+            self.client_readable(cid);
+        }
+    }
+
+    /// Read and handle everything child `i` has sent.
     fn drain_socket(&mut self, i: usize) {
         let mut lines = Vec::new();
         {
@@ -491,7 +647,7 @@ impl Supervisor {
                 match p.sock.read(&mut chunk) {
                     Ok(0) => {
                         // The child closed it (it is exiting): stop watching.
-                        let _ = kq_change(&self.kq, kev(p.sock.as_raw_fd() as usize, libc::EVFILT_READ, libc::EV_DELETE, 0, 0));
+                        unwatch_read(&self.kq, p.sock.as_raw_fd());
                         p.sock_open = false;
                         break;
                     }
@@ -500,7 +656,7 @@ impl Supervisor {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         log::warn!("'{}' socket: {e}", k.conf.name);
-                        let _ = kq_change(&self.kq, kev(p.sock.as_raw_fd() as usize, libc::EVFILT_READ, libc::EV_DELETE, 0, 0));
+                        unwatch_read(&self.kq, p.sock.as_raw_fd());
                         p.sock_open = false;
                         break;
                     }
@@ -516,33 +672,277 @@ impl Supervisor {
         }
     }
 
+    /// Answer every client waiting on child `i` for `w`.
+    fn resolve(&mut self, i: usize, w: Wait, r: &Reply) {
+        let waiters = std::mem::take(&mut self.kids[i].waiters);
+        for (cid, ww) in waiters {
+            if ww == w {
+                self.reply(cid, r);
+            } else {
+                self.kids[i].waiters.push((cid, ww));
+            }
+        }
+    }
+
     fn message(&mut self, i: usize, line: &str) {
-        let k = &mut self.kids[i];
-        let name = &k.conf.name;
+        let name = self.kids[i].conf.name.clone();
         match protocol::decode::<FromChild>(line) {
             Ok(FromChild::Ready { mountpoint, external_uuid }) => {
                 log::info!(
                     "'{name}' is mounted at {mountpoint}{}",
                     external_uuid.map(|u| format!(" (drive {u})")).unwrap_or_default()
                 );
-                if matches!(k.state, State::Starting) {
-                    k.state = State::Running;
+                if matches!(self.kids[i].state, State::Starting) {
+                    self.kids[i].state = State::Running;
                 }
+                self.resolve(i, Wait::Start, &Reply::Ok);
             }
             Ok(FromChild::Drive { present }) => {
+                let k = &mut self.kids[i];
                 if k.drive != Some(present) {
                     log::info!("'{name}': drive {}", if present { "connected" } else { "not available" });
                     k.drive = Some(present);
                 }
             }
             Ok(FromChild::Stats { journal_pending, local_bytes }) => {
-                log::debug!("'{name}': {journal_pending} change(s) pending, local {local_bytes:?} bytes");
+                self.kids[i].stats = Some((journal_pending, local_bytes));
             }
             Ok(FromChild::Ok) => log::debug!("'{name}': ok"),
-            Ok(FromChild::Busy) => log::info!("'{name}' is busy (files open); waiting for it to stop"),
-            Ok(FromChild::Error { message }) => log::warn!("'{name}' reported an error: {message}"),
+            Ok(FromChild::Busy) => {
+                let k = &mut self.kids[i];
+                let Some(p) = k.proc.as_mut() else { return };
+                match p.stop_mode {
+                    Some(StopMode::User { force: false } | StopMode::Restart) => {
+                        // Call the stop off: the mount stays up.
+                        log::info!("'{name}' is busy (files open); not stopping it");
+                        p.stop_mode = None;
+                        p.stop_sent = None;
+                        k.state = State::Running;
+                        self.resolve(i, Wait::Stop, &Reply::Busy);
+                        self.resolve(i, Wait::Start, &Reply::Busy);
+                    }
+                    _ => log::info!("'{name}' is busy (files open); waiting for it to stop"),
+                }
+            }
+            Ok(FromChild::Drained) => self.resolve(i, Wait::Drain, &Reply::Ok),
+            Ok(FromChild::DriveAbsent) => self.resolve(i, Wait::Drain, &Reply::DriveAbsent),
+            Ok(FromChild::Error { message }) => {
+                log::warn!("'{name}' reported an error: {message}");
+                self.resolve(i, Wait::Drain, &Reply::Error { message });
+            }
             Err(e) => log::warn!("'{name}' sent something unexpected ({e}): {}", line.trim_end()),
         }
+    }
+
+    // -------------------------------------------------------------- control
+
+    fn accept(&mut self) {
+        loop {
+            let stream = match self.listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    log::warn!("control socket: {e}");
+                    return;
+                }
+            };
+            let (mut uid, mut gid) = (0, 0);
+            if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 || uid != unsafe { libc::getuid() } {
+                log::warn!("control socket: refusing a connection from uid {uid}");
+                continue;
+            }
+            if stream.set_nonblocking(true).is_err() || watch_read(&self.kq, stream.as_raw_fd()).is_err() {
+                continue;
+            }
+            let id = self.next_client;
+            self.next_client += 1;
+            self.clients.insert(id, Client { stream, buf: Vec::new() });
+        }
+    }
+
+    fn client_readable(&mut self, cid: u64) {
+        let mut lines = Vec::new();
+        let mut closed = false;
+        if let Some(c) = self.clients.get_mut(&cid) {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match c.stream.read(&mut chunk) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => c.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            while let Some(pos) = c.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = c.buf.drain(..=pos).collect();
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
+        }
+        for l in lines {
+            match serde_json::from_str::<Request>(l.trim_end()) {
+                Ok(r) => self.request(cid, r),
+                Err(e) => self.reply(cid, &Reply::Error { message: format!("bad request: {e}") }),
+            }
+        }
+        if closed {
+            self.drop_client(cid);
+        }
+    }
+
+    fn drop_client(&mut self, cid: u64) {
+        if let Some(c) = self.clients.remove(&cid) {
+            unwatch_read(&self.kq, c.stream.as_raw_fd());
+        }
+        for k in &mut self.kids {
+            k.waiters.retain(|(c, _)| *c != cid);
+        }
+    }
+
+    fn reply(&mut self, cid: u64, r: &Reply) {
+        let Some(c) = self.clients.get_mut(&cid) else { return };
+        let mut line = serde_json::to_string(r).expect("replies serialize");
+        line.push('\n');
+        // Replies are small; a client that cannot take one is dropped.
+        let _ = c.stream.set_nonblocking(false);
+        let _ = c.stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let ok = c.stream.write_all(line.as_bytes()).is_ok();
+        let _ = c.stream.set_nonblocking(true);
+        if !ok {
+            self.drop_client(cid);
+        }
+    }
+
+    fn kid(&self, name: &str) -> Option<usize> {
+        self.kids.iter().position(|k| k.conf.name == name)
+    }
+
+    fn request(&mut self, cid: u64, req: Request) {
+        log::debug!("control: {req:?}");
+        if self.shutting_down && !matches!(req, Request::Status) {
+            return self.reply(cid, &Reply::Error { message: "the supervisor is shutting down".into() });
+        }
+        match req {
+            Request::Status => {
+                let mounts = self.kids.iter().map(status_of).collect();
+                self.reply(cid, &Reply::Status { mounts });
+            }
+            Request::Start { name } => self.req_start(cid, &name),
+            Request::Stop { name, force } => match self.kid(&name) {
+                None => self.reply(cid, &Reply::Error { message: format!("no mount named '{name}'") }),
+                Some(i) if self.kids[i].proc.is_none() => {
+                    self.stop(i, StopMode::User { force });
+                    self.reply(cid, &Reply::Ok);
+                }
+                Some(i) => {
+                    log::info!("stopping '{name}'{} (requested)", if force { " by force" } else { "" });
+                    self.kids[i].waiters.push((cid, Wait::Stop));
+                    self.stop(i, StopMode::User { force });
+                }
+            },
+            Request::Restart { name } => match self.kid(&name) {
+                Some(i) if self.kids[i].proc.is_some() => {
+                    log::info!("restarting '{name}' (requested)");
+                    self.kids[i].waiters.push((cid, Wait::Start));
+                    self.stop(i, StopMode::Restart);
+                }
+                _ => self.req_start(cid, &name),
+            },
+            Request::Drain { name } => match self.kid(&name) {
+                Some(i) if matches!(self.kids[i].state, State::Running) => {
+                    self.kids[i].waiters.push((cid, Wait::Drain));
+                    if let Some(p) = self.kids[i].proc.as_mut() {
+                        send(p, &ToChild::Drain);
+                    }
+                }
+                Some(_) => self.reply(cid, &Reply::Error { message: format!("'{name}' is not running") }),
+                None => self.reply(cid, &Reply::Error { message: format!("no mount named '{name}'") }),
+            },
+            Request::Forget { name } => match self.kid(&name) {
+                Some(i) if self.kids[i].proc.is_some() => {
+                    self.reply(cid, &Reply::Error { message: format!("'{name}' is still running") })
+                }
+                Some(i) => {
+                    log::info!("forgetting '{name}'");
+                    let k = self.kids.remove(i);
+                    for (c, _) in k.waiters {
+                        self.reply(c, &Reply::Error { message: format!("'{name}' was removed") });
+                    }
+                    self.reply(cid, &Reply::Ok);
+                }
+                None => self.reply(cid, &Reply::Ok),
+            },
+        }
+    }
+
+    /// Start `name` from its current config entry; answer once it is up.
+    fn req_start(&mut self, cid: u64, name: &str) {
+        let conf = match load_config(&self.config_file, &self.home) {
+            Ok(c) => c.mount(name).cloned(),
+            Err(e) => return self.reply(cid, &Reply::Error { message: e }),
+        };
+        let Some(conf) = conf else {
+            return self.reply(cid, &Reply::Error { message: format!("no mount named '{name}' in the config") });
+        };
+        if conf.removing {
+            return self.reply(cid, &Reply::Error { message: format!("'{name}' is being removed") });
+        }
+        let i = match self.kid(name) {
+            Some(i) => i,
+            None => {
+                self.kids.push(Kid::new(conf.clone(), State::Stopped));
+                self.kids.len() - 1
+            }
+        };
+        let k = &mut self.kids[i];
+        match k.state {
+            State::Running => return self.reply(cid, &Reply::Ok),
+            State::Starting => {}
+            State::Stopping => {
+                return self.reply(cid, &Reply::Error { message: format!("'{name}' is stopping; try again when it has") });
+            }
+            State::Waiting(_) | State::Stopped | State::Failed(_) => {
+                log::info!("starting '{name}' (requested)");
+                k.conf = conf;
+                k.crashes.clear();
+                k.backoff = Duration::from_secs(1);
+                k.state = State::Waiting(Instant::now());
+            }
+        }
+        k.waiters.push((cid, Wait::Start));
+    }
+}
+
+fn status_of(k: &Kid) -> MountStatus {
+    let (state, detail) = match &k.state {
+        State::Waiting(at) => {
+            ("waiting", Some(format!("starts in {}s", at.saturating_duration_since(Instant::now()).as_secs())))
+        }
+        State::Starting => ("starting", None),
+        State::Running => ("running", None),
+        State::Stopping => ("stopping", None),
+        State::Stopped if !k.conf.enabled => ("stopped", Some("disabled in the config".into())),
+        State::Stopped => ("stopped", None),
+        State::Failed(_) if k.conf.removing => ("removing", Some("`extstore remove` did not finish; run it again".into())),
+        State::Failed(why) => ("failed", Some(why.clone())),
+    };
+    MountStatus {
+        name: k.conf.name.clone(),
+        mountpoint: k.conf.mountpoint.to_string_lossy().into_owned(),
+        state: state.into(),
+        detail,
+        pid: k.proc.as_ref().map(|p| p.child.id()),
+        uptime_secs: k.proc.as_ref().map(|p| p.started.elapsed().as_secs()),
+        drive: k.drive,
+        journal_pending: k.stats.map(|s| s.0),
+        local_bytes: k.stats.and_then(|s| s.1),
     }
 }
 

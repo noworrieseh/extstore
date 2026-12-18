@@ -183,10 +183,38 @@ fn handle(line: &str) {
                 message: format!("unmount: {}", io::Error::from_raw_os_error(e)),
             }),
         },
+        Ok(ToChild::Drain) => {
+            // Can take a while (large files): answer from its own thread so
+            // a `stop` meanwhile is still read.
+            std::thread::Builder::new()
+                .name("extstore-drain".into())
+                .spawn(|| send(&drain()))
+                .expect("spawning drain");
+        }
         Err(e) => {
             log::warn!("ignoring message from the supervisor: {e}: {}", line.trim_end());
             send(&FromChild::Error { message: format!("not understood: {e}") });
         }
+    }
+}
+
+/// Wait until the write-back worker has applied every journal entry.
+fn drain() -> FromChild {
+    let fs = fs::get();
+    let (Some(journal), Some(ext)) = (fs.journal.as_ref(), fs.external.as_ref()) else {
+        return FromChild::Drained; // no drive configured: nothing to apply
+    };
+    log::info!("draining {} pending change(s) to the drive", journal.len());
+    loop {
+        if !ext.is_present() {
+            log::info!("cannot drain: the drive is not connected");
+            return FromChild::DriveAbsent;
+        }
+        if journal.len() == 0 {
+            log::info!("drained: everything is on the drive");
+            return FromChild::Drained;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

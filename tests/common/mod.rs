@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -785,4 +785,145 @@ impl Drop for Fixture {
             Self::clear_leftovers(&self.root);
         }
     }
+}
+
+// ---------------------------------------------------------------- supervisor
+
+/// `extstore daemon` run with the fixture's HOME.
+pub struct Daemon {
+    child: Option<Child>,
+    support: PathBuf,
+    home: PathBuf,
+    stderr: PathBuf,
+}
+
+pub fn support(fx: &Fixture) -> PathBuf {
+    fx.home.join("Library/Application Support/extstore")
+}
+
+/// A mount named `name` with everything under the fixture root.
+pub fn mount_toml(fx: &Fixture, name: &str, extra: &str) -> String {
+    let r = &fx.root;
+    for d in [r.join(format!("mnt-{name}")), fx.drive.join(name)] {
+        fs::create_dir_all(d).unwrap();
+    }
+    format!(
+        "[[mount]]\nname = \"{name}\"\nmountpoint = \"{mp}\"\nlocal = \"{l}\"\nstate = \"{s}\"\nexternal = \"{e}\"\n{extra}\n",
+        mp = r.join(format!("mnt-{name}")).display(),
+        l = r.join(name).join("local").display(),
+        s = r.join(name).join("state").display(),
+        e = fx.drive.join(name).display(),
+    )
+}
+
+pub fn mnt(fx: &Fixture, name: &str) -> PathBuf {
+    fx.root.join(format!("mnt-{name}"))
+}
+
+pub fn child_log(fx: &Fixture, name: &str) -> String {
+    fs::read_to_string(fx.root.join(name).join("state/extstore.log")).unwrap_or_default()
+}
+
+pub fn mounted(p: &Path) -> bool {
+    is_mounted(p) && fs::read_dir(p).is_ok()
+}
+
+impl Daemon {
+    pub fn start(fx: &Fixture, config: &str, rust_log: &str) -> Daemon {
+        let support = support(fx);
+        fs::create_dir_all(&support).unwrap();
+        fs::write(support.join("config.toml"), config).unwrap();
+        Self::spawn(fx, rust_log)
+    }
+
+    /// Start with whatever config is (or is not) there.
+    pub fn spawn(fx: &Fixture, rust_log: &str) -> Daemon {
+        let stderr = fx.root.join("daemon.stderr");
+        let f = fs::OpenOptions::new().create(true).append(true).open(&stderr).unwrap();
+        let child = Command::new(BIN)
+            .arg("daemon")
+            .env("HOME", &fx.home)
+            .env("RUST_LOG", rust_log)
+            .stdout(f.try_clone().unwrap())
+            .stderr(f)
+            .spawn()
+            .expect("spawn extstore daemon");
+        Daemon { child: Some(child), support: support(fx), home: fx.home.clone(), stderr }
+    }
+
+    pub fn log(&self) -> String {
+        let mut s = fs::read_to_string(self.support.join("supervisor.log")).unwrap_or_default();
+        s.push_str(&fs::read_to_string(&self.stderr).unwrap_or_default());
+        s
+    }
+
+    pub fn count(&self, needle: &str) -> usize {
+        self.log().matches(needle).count()
+    }
+
+    pub fn wait_count(&self, needle: &str, n: usize) {
+        assert!(
+            wait_for(Duration::from_secs(30), || self.count(needle) >= n),
+            "{needle:?} not logged {n} time(s):\n{}",
+            self.log()
+        );
+    }
+
+    /// The pid of the latest start of `name`.
+    pub fn pid_of(&self, name: &str) -> i32 {
+        let needle = format!("started '{name}' (pid ");
+        let log = self.log();
+        let at = log.rfind(&needle).unwrap_or_else(|| panic!("'{name}' never started:\n{log}")) + needle.len();
+        log[at..].split(')').next().unwrap().parse().unwrap()
+    }
+
+    pub fn signal(&self, sig: i32) {
+        let c = self.child.as_ref().expect("running");
+        unsafe { libc::kill(c.id() as i32, sig) };
+    }
+
+    pub fn wait(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let c = self.child.as_mut()?;
+        let t0 = Instant::now();
+        while t0.elapsed() < timeout {
+            if let Ok(Some(s)) = c.try_wait() {
+                self.child = None;
+                return Some(s);
+            }
+            sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    pub fn term(&mut self) -> ExitStatus {
+        self.signal(libc::SIGTERM);
+        self.wait(Duration::from_secs(40)).unwrap_or_else(|| panic!("supervisor did not exit:\n{}", self.log()))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            self.signal(libc::SIGTERM);
+            if self.wait(Duration::from_secs(40)).is_none()
+                && let Some(mut c) = self.child.take()
+            {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        let _ = &self.home;
+    }
+}
+
+pub fn wait_mounted(d: &Daemon, p: &Path) {
+    assert!(wait_for(Duration::from_secs(30), || mounted(p)), "{} not mounted:\n{}", p.display(), d.log());
+}
+
+pub fn wait_unmounted(d: &Daemon, p: &Path) {
+    assert!(wait_for(Duration::from_secs(30), || !is_mounted(p)), "{} still mounted:\n{}", p.display(), d.log());
+}
+
+pub fn pid_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
 }

@@ -49,7 +49,8 @@ const OPTION_KEYS: &[&str] = &[
     "restart_backoff_max",
     "restore_on_remove",
 ];
-const MOUNT_KEYS: &[&str] = &["name", "mountpoint", "external", "external_uuid", "local", "state", "options", "enabled"];
+const MOUNT_KEYS: &[&str] =
+    &["name", "mountpoint", "external", "external_uuid", "local", "state", "options", "enabled", "removing"];
 
 /// How the supervisor treats a mount that keeps crashing.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +77,9 @@ pub struct MountConf {
     pub promote_after: u32,
     pub options: Vec<String>,
     pub enabled: bool,
+    /// Set by `extstore remove` while it moves the data back; the
+    /// supervisor never starts such a mount.
+    pub removing: bool,
     pub policy: Policy,
     pub restore_on_remove: bool,
 }
@@ -124,6 +128,7 @@ struct RawMount {
     #[serde(default)]
     options: Vec<String>,
     enabled: Option<bool>,
+    removing: Option<bool>,
     #[serde(flatten)]
     opts: RawOpts,
 }
@@ -274,6 +279,7 @@ impl Config {
                 promote_after: m.opts.promote_after.or(d.promote_after).unwrap_or(2),
                 options: m.options.clone(),
                 enabled: m.enabled.unwrap_or(true),
+                removing: m.removing.unwrap_or(false),
                 policy,
                 restore_on_remove: m.opts.restore_on_remove.or(d.restore_on_remove).unwrap_or(true),
                 name,
@@ -306,6 +312,93 @@ impl Config {
     pub fn load(file: &Path, home: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         Config::parse(&text, home).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    /// The config at the default location; no file means no mounts.
+    pub fn load_default(home: &Path) -> Result<Config, String> {
+        let f = path_in(home);
+        if f.exists() { Config::load(&f, home) } else { Config::parse("", home) }
+    }
+
+    pub fn mount(&self, name: &str) -> Option<&MountConf> {
+        self.mounts.iter().find(|m| m.name == name)
+    }
+}
+
+/// `~/Library/Application Support/extstore/config.toml`
+pub fn path_in(home: &Path) -> PathBuf {
+    config::support_root(home).join(FILE_NAME)
+}
+
+/// Change the config file: under `config.lock`, read it, let `f` change the
+/// document (comments and layout are kept), validate the result as a whole,
+/// and replace the file atomically. Nothing is written if `f` or the
+/// validation fails.
+pub fn edit(
+    home: &Path,
+    f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+) -> Result<Config, String> {
+    use std::os::fd::AsRawFd;
+    let root = config::support_root(home);
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("config.lock"))
+        .map_err(|e| format!("config.lock: {e}"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("config.lock: {}", std::io::Error::last_os_error()));
+    }
+    let file = path_in(home);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{}: {e}", file.display()))?;
+    f(&mut doc)?;
+    let new = doc.to_string();
+    let cfg = Config::parse(&new, home).map_err(|e| format!("the change would make the config invalid: {e}"))?;
+    let tmp = root.join(format!(".config.toml.{}", std::process::id()));
+    std::fs::write(&tmp, &new)
+        .and_then(|_| std::fs::rename(&tmp, &file))
+        .map_err(|e| format!("writing {}: {e}", file.display()))?;
+    Ok(cfg)
+}
+
+/// Index of the `[[mount]]` named `name` (explicitly or by derivation).
+pub fn find_mount(doc: &toml_edit::DocumentMut, name: &str, home: &Path) -> Option<usize> {
+    let arr = doc.get("mount")?.as_array_of_tables()?;
+    arr.iter().position(|t| {
+        match t.get("name").and_then(|v| v.as_str()) {
+            Some(n) => n == name,
+            None => t
+                .get("mountpoint")
+                .and_then(|v| v.as_str())
+                .and_then(|mp| path(mp, home, "mountpoint").ok())
+                .is_some_and(|mp| config::derive_name(&mp, home) == name),
+        }
+    })
+}
+
+/// The `[[mount]]` table at `i`.
+pub fn mount_table(doc: &mut toml_edit::DocumentMut, i: usize) -> &mut toml_edit::Table {
+    doc["mount"].as_array_of_tables_mut().and_then(|a| a.get_mut(i)).expect("index from find_mount")
+}
+
+/// Append a `[[mount]]` table.
+pub fn append_mount(doc: &mut toml_edit::DocumentMut, t: toml_edit::Table) {
+    if doc.get("mount").and_then(|m| m.as_array_of_tables()).is_none() {
+        doc.insert("mount", toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    doc["mount"].as_array_of_tables_mut().expect("just made").push(t);
+}
+
+/// Remove the `[[mount]]` at `i`.
+pub fn remove_mount(doc: &mut toml_edit::DocumentMut, i: usize) {
+    if let Some(a) = doc.get_mut("mount").and_then(|m| m.as_array_of_tables_mut()) {
+        a.remove(i);
     }
 }
 
@@ -436,6 +529,50 @@ mod tests {
             let e = parse(text).expect_err(text);
             assert!(e.contains(want), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn edits_keep_comments_and_validate() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/conf-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let f = path_in(&home);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "# my mounts\n[defaults]\nmin_free = \"2G\" # keep room\n\n[[mount]]\nmountpoint = \"~/.cache\"\n").unwrap();
+
+        let cfg = edit(&home, |doc| {
+            let mut t = toml_edit::Table::new();
+            t["name"] = toml_edit::value("b");
+            t["mountpoint"] = toml_edit::value("/b");
+            append_mount(doc, t);
+            let i = find_mount(doc, "cache", &home).ok_or("no cache")?;
+            mount_table(doc, i)["enabled"] = toml_edit::value(false);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cfg.mounts.len(), 2);
+        assert!(!cfg.mount("cache").unwrap().enabled);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("# my mounts") && text.contains("# keep room"), "{text}");
+
+        // An edit that breaks the config is not written.
+        let e = edit(&home, |doc| {
+            let mut t = toml_edit::Table::new();
+            t["mountpoint"] = toml_edit::value("/b/inside");
+            append_mount(doc, t);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(e.contains("overlap"), "{e}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+
+        edit(&home, |doc| {
+            let i = find_mount(doc, "b", &home).ok_or("no b")?;
+            remove_mount(doc, i);
+            Ok(())
+        })
+        .unwrap();
+        assert!(Config::load_default(&home).unwrap().mount("b").is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

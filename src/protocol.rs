@@ -43,6 +43,10 @@ pub enum FromChild {
     Ok,
     /// Reply to `stop`: the mount point is busy (files are open).
     Busy,
+    /// Reply to `drain`: every journal entry has been applied to the drive.
+    Drained,
+    /// Reply to `drain`: the drive is not connected, so it cannot be.
+    DriveAbsent,
     /// Reply: the request failed or was not understood.
     Error { message: String },
 }
@@ -53,6 +57,9 @@ pub enum FromChild {
 pub enum ToChild {
     /// Unmount and exit 0; answered `ok` once unmounted, or `busy`.
     Stop,
+    /// Apply the whole journal to the drive; answered `drained`, or
+    /// `drive-absent` if the drive is (or goes) away first.
+    Drain,
 }
 
 /// One message as a line, newline included.
@@ -91,12 +98,17 @@ mod tests {
             FromChild::Stats { journal_pending: 0, local_bytes: Some(1 << 30) },
             FromChild::Ok,
             FromChild::Busy,
+            FromChild::Drained,
+            FromChild::DriveAbsent,
             FromChild::Error { message: "unknown message".into() },
         ];
         for m in all {
             assert_eq!(decode::<FromChild>(&encode(&m)).unwrap(), m);
         }
-        assert_eq!(decode::<ToChild>(&encode(&ToChild::Stop)).unwrap(), ToChild::Stop);
+        for m in [ToChild::Stop, ToChild::Drain] {
+            assert_eq!(decode::<ToChild>(&encode(&m)).unwrap(), m);
+        }
+        assert_eq!(encode(&FromChild::DriveAbsent), "{\"msg\":\"drive-absent\"}\n");
     }
 
     #[test]
