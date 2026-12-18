@@ -575,10 +575,17 @@ impl Fixture {
         false
     }
 
-    /// Run the extstore CLI (not a mount) with `HOME` set to the fake home.
+    /// The LaunchAgent label the CLI uses in this test, never the real one.
+    pub fn agent_label(&self) -> String {
+        format!("local.extstore.test-{}", self.root.file_name().unwrap().to_string_lossy())
+    }
+
+    /// Run the extstore CLI (not a mount) with `HOME` set to the fake home
+    /// and a LaunchAgent label of the test's own.
     pub fn cli(&self, args: &[&str]) -> std::process::Output {
         Command::new(BIN)
             .env("HOME", &self.home)
+            .env("EXTSTORE_AGENT_LABEL", self.agent_label())
             .env("RUST_LOG", "warn")
             .args(args)
             .output()

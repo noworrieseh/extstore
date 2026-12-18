@@ -33,7 +33,7 @@ fn err(out: Output) -> String {
 
 fn cli_env(fx: &Fixture, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(BIN);
-    c.env("HOME", &fx.home).env("RUST_LOG", "warn").args(args);
+    c.env("HOME", &fx.home).env("EXTSTORE_AGENT_LABEL", fx.agent_label()).env("RUST_LOG", "warn").args(args);
     for (k, v) in env {
         c.env(k, v);
     }

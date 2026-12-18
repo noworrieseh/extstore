@@ -1,47 +1,70 @@
-//! LaunchAgent that mounts at login: `~/Library/LaunchAgents/local.extstore.<name>.plist`.
+//! The LaunchAgent that runs the supervisor at login:
+//! `~/Library/LaunchAgents/local.extstore.plist`, running `extstore daemon`.
 //!
-//! Unused until milestone 11, when `extstore setup` installs the single
-//! agent (`local.extstore`, running `extstore daemon`).
-#![allow(dead_code)]
+//! launchd restarts the supervisor if it crashes, but not after a clean exit
+//! (`KeepAlive {SuccessfulExit: false}`); its stderr goes to
+//! `supervisor.stderr` next to `supervisor.log`, which catches anything
+//! written before the supervisor's own log is open. `HOME` is written into
+//! the plist so the supervisor finds the same config `setup` used.
 //!
-//! The agent runs the same `extstore` binary in the foreground with the
-//! options given to `extstore setup`. launchd restarts it if it crashes, but
-//! not after a clean exit (e.g. `umount`), and logs go to
-//! `<state>/extstore.log`.
+//! `EXTSTORE_AGENT_LABEL` overrides the label (and the plist's file name);
+//! the opt-in launchd test uses it so it never touches a real agent.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn label(name: &str) -> String {
-    format!("local.extstore.{name}")
+pub const LABEL: &str = "local.extstore";
+
+pub fn label() -> String {
+    std::env::var("EXTSTORE_AGENT_LABEL").unwrap_or_else(|_| LABEL.to_string())
 }
 
-pub fn plist_path(home: &Path, name: &str) -> PathBuf {
-    home.join("Library/LaunchAgents").join(format!("{}.plist", label(name)))
+pub fn plist_path(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents").join(format!("{}.plist", label()))
 }
 
-/// Write the agent's plist.
-pub fn write_plist(path: &Path, name: &str, args: &[String], log: &Path) -> io::Result<()> {
+/// The plist for `exe daemon`, with `home` as `HOME` and stderr in `stderr`.
+pub fn plist(exe: &Path, home: &Path, stderr: &Path) -> plist::Value {
     use plist::{Dictionary, Value};
+    let s = |p: &Path| Value::String(p.to_string_lossy().into_owned());
     let mut d = Dictionary::new();
-    d.insert("Label".into(), Value::String(label(name)));
-    d.insert("ProgramArguments".into(), Value::Array(args.iter().cloned().map(Value::String).collect()));
+    d.insert("Label".into(), Value::String(label()));
+    d.insert("ProgramArguments".into(), Value::Array(vec![s(exe), Value::String("daemon".into())]));
     d.insert("RunAtLoad".into(), Value::Boolean(true));
-    // Restart after a crash, not after a clean unmount.
+    // Restart after a crash, not after a clean exit (SIGTERM, bootout).
     let mut keep = Dictionary::new();
     keep.insert("SuccessfulExit".into(), Value::Boolean(false));
     d.insert("KeepAlive".into(), Value::Dictionary(keep));
     let mut env = Dictionary::new();
     env.insert("RUST_LOG".into(), Value::String("info".into()));
+    env.insert("HOME".into(), s(home));
     d.insert("EnvironmentVariables".into(), Value::Dictionary(env));
-    let log = log.to_string_lossy().into_owned();
-    d.insert("StandardOutPath".into(), Value::String(log.clone()));
-    d.insert("StandardErrorPath".into(), Value::String(log));
+    d.insert("StandardOutPath".into(), s(stderr));
+    d.insert("StandardErrorPath".into(), s(stderr));
+    d.insert("ProcessType".into(), Value::String("Background".into()));
+    Value::Dictionary(d)
+}
+
+/// What `write` would do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Written {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+/// Write the plist at `path` if it is missing or different.
+pub fn write(path: &Path, value: &plist::Value) -> io::Result<Written> {
+    let existing = plist::Value::from_file(path).ok();
+    if existing.as_ref() == Some(value) {
+        return Ok(Written::Unchanged);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    Value::Dictionary(d).to_file_xml(path).map_err(io::Error::other)
+    value.to_file_xml(path).map_err(io::Error::other)?;
+    Ok(if existing.is_some() { Written::Updated } else { Written::Created })
 }
 
 /// ProgramArguments of an installed agent.
@@ -55,36 +78,46 @@ pub fn read_args(path: &Path) -> io::Result<Vec<String>> {
     Ok(args.iter().filter_map(|a| a.as_string().map(str::to_string)).collect())
 }
 
-/// The value following `opt` in an argument list.
-pub fn arg_value<'a>(args: &'a [String], opt: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == opt).and_then(|i| args.get(i + 1)).map(String::as_str)
-}
-
 fn gui_domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
-/// `launchctl bootstrap gui/<uid> <plist>`: load and start the agent.
-pub fn load(path: &Path) -> io::Result<()> {
-    let out = Command::new("/bin/launchctl").arg("bootstrap").arg(gui_domain()).arg(path).output()?;
+fn launchctl(args: &[&str]) -> io::Result<()> {
+    let out = Command::new("/bin/launchctl").args(args).output()?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(io::Error::other(if msg.is_empty() { format!("exit {}", out.status) } else { msg }))
     }
 }
 
-/// `launchctl bootout gui/<uid>/<label>`: stop and unload the agent.
-pub fn unload(name: &str) -> io::Result<()> {
-    let out = Command::new("/bin/launchctl")
-        .arg("bootout")
-        .arg(format!("{}/{}", gui_domain(), label(name)))
-        .output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+/// Whether launchd has the agent loaded.
+pub fn is_loaded() -> bool {
+    Command::new("/bin/launchctl")
+        .arg("print")
+        .arg(format!("{}/{}", gui_domain(), label()))
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// `launchctl bootstrap gui/<uid> <plist>`: load and start the agent.
+pub fn load(path: &Path) -> io::Result<()> {
+    launchctl(&["bootstrap", &gui_domain(), &path.to_string_lossy()])
+}
+
+/// `launchctl bootout gui/<uid>/<label>`: stop (SIGTERM) and unload it.
+pub fn unload() -> io::Result<()> {
+    launchctl(&["bootout", &format!("{}/{}", gui_domain(), label())])
+}
+
+/// Restart it (e.g. after `make install`): `bootout`, which sends SIGTERM
+/// so the supervisor stops its mounts cleanly, then `bootstrap`.
+pub fn restart(path: &Path) -> io::Result<()> {
+    if is_loaded() {
+        unload()?;
     }
+    load(path)
 }
 
 #[cfg(test)]
@@ -92,19 +125,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plist_round_trip() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/unit");
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(format!("agent-{}.plist", std::process::id()));
-        let args: Vec<String> = ["/x/extstore", "--name", "cache", "--external", "/Volumes/A b/c&d", "-f", "/Users/u/.cache"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        write_plist(&p, "cache", &args, Path::new("/tmp/log")).unwrap();
-        assert_eq!(read_args(&p).unwrap(), args);
-        assert_eq!(arg_value(&args, "--external"), Some("/Volumes/A b/c&d"));
-        assert_eq!(arg_value(&args, "--max-local"), None);
-        let _ = std::fs::remove_file(&p);
-        assert_eq!(label("cache"), "local.extstore.cache");
+    fn plist_round_trip_and_unchanged() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/unit/agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("LaunchAgents/local.extstore.plist");
+        let v = plist(Path::new("/x/extstore"), Path::new("/Users/u"), Path::new("/Users/u/s/supervisor.stderr"));
+        assert_eq!(write(&p, &v).unwrap(), Written::Created);
+        assert_eq!(write(&p, &v).unwrap(), Written::Unchanged);
+        assert_eq!(read_args(&p).unwrap(), ["/x/extstore", "daemon"]);
+        let v2 = plist(Path::new("/y/extstore"), Path::new("/Users/u"), Path::new("/Users/u/s/supervisor.stderr"));
+        assert_eq!(write(&p, &v2).unwrap(), Written::Updated);
+        let lint = Command::new("/usr/bin/plutil").arg("-lint").arg(&p).output().unwrap();
+        assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stdout));
+        let d = plist::Value::from_file(&p).unwrap();
+        let env = d.as_dictionary().unwrap().get("EnvironmentVariables").unwrap().as_dictionary().unwrap();
+        assert_eq!(env.get("HOME").unwrap().as_string(), Some("/Users/u"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

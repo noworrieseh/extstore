@@ -15,7 +15,7 @@ use crate::commands::{self, MountState};
 use crate::conf::{self, Config, MountConf};
 use crate::control::{self, MountStatus, Reply, Request};
 use crate::journal::Journal;
-use crate::{AddArgs, NameArgs, RemoveArgs, StatusArgs, StopArgs, config, external, pins, restore};
+use crate::{AddArgs, AgentArgs, AgentCmd, NameArgs, RemoveArgs, SetupArgs, StatusArgs, StopArgs, agent, config, external, pins, restore};
 
 /// How long `start` and `restart` wait for the mount to come up.
 const START_WAIT: Duration = Duration::from_secs(60);
@@ -53,6 +53,93 @@ fn set_enabled(home: &Path, name: &str, on: bool) -> Result<(), String> {
 // ------------------------------------------------------------------ add
 
 pub fn add(a: AddArgs) -> ExitCode {
+    let start = !a.no_start;
+    add_with(&a, start)
+}
+
+/// `add`, then make sure the agent is installed and running. If the
+/// supervisor is not running yet, loading the agent starts it, and it
+/// mounts the new entry from the config.
+pub fn setup(a: SetupArgs) -> ExitCode {
+    let home = match home() {
+        Ok(h) => h,
+        Err(c) => return c,
+    };
+    let running = matches!(control::request(&home, &Request::Status, Some(Duration::from_secs(5))), Ok(Some(_)));
+    let code = add_with(&a.add, running && !a.add.no_start);
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    match agent_install(&home, a.no_load) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
+}
+
+pub fn agent(a: AgentArgs) -> ExitCode {
+    let home = match home() {
+        Ok(h) => h,
+        Err(c) => return c,
+    };
+    let r = match a.cmd {
+        AgentCmd::Install { no_load } => agent_install(&home, no_load),
+        AgentCmd::Uninstall { no_load } => agent_uninstall(&home, no_load),
+        AgentCmd::Restart => agent::restart(&agent::plist_path(&home))
+            .map(|_| println!("supervisor restarted"))
+            .map_err(|e| format!("launchctl: {e}")),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
+}
+
+fn agent_install(home: &Path, no_load: bool) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot find my own executable: {e}"))?;
+    let path = agent::plist_path(home);
+    let stderr = config::support_root(home).join("supervisor.stderr");
+    let written = agent::write(&path, &agent::plist(&exe, home, &stderr)).map_err(|e| format!("{}: {e}", path.display()))?;
+    match written {
+        agent::Written::Created => println!("installed {} (runs {} daemon)", path.display(), exe.display()),
+        agent::Written::Updated => println!("updated {} (runs {} daemon)", path.display(), exe.display()),
+        agent::Written::Unchanged => {}
+    }
+    if no_load {
+        if !agent::is_loaded() {
+            println!("not loaded (--no-load); load it with: launchctl bootstrap gui/$(id -u) {}", path.display());
+        }
+        return Ok(());
+    }
+    if agent::is_loaded() {
+        if written == agent::Written::Updated {
+            println!("the supervisor is running an older setup; restart it with: extstore agent restart");
+        }
+        return Ok(());
+    }
+    agent::load(&path).map_err(|e| format!("launchctl bootstrap: {e}"))?;
+    println!("supervisor started; it also starts at login");
+    Ok(())
+}
+
+fn agent_uninstall(home: &Path, no_load: bool) -> Result<(), String> {
+    let path = agent::plist_path(home);
+    if !no_load && agent::is_loaded() {
+        // SIGTERM: the supervisor stops every mount, then exits.
+        agent::unload().map_err(|e| format!("launchctl bootout: {e}"))?;
+        println!("supervisor stopped");
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => println!("removed {}", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => println!("no agent at {}", path.display()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    println!("the config and every mount's data are left in place");
+    Ok(())
+}
+
+fn add_with(a: &AddArgs, start: bool) -> ExitCode {
     let m = &a.mount;
     let home = match home() {
         Ok(h) => h,
@@ -175,6 +262,9 @@ pub fn add(a: AddArgs) -> ExitCode {
         println!("not started (--no-start); start it with: extstore start {}", p.name);
         return ExitCode::SUCCESS;
     }
+    if !start {
+        return ExitCode::SUCCESS;
+    }
     start_and_report(&home, &p.name)
 }
 
@@ -220,7 +310,10 @@ fn start_and_report(home: &Path, name: &str) -> ExitCode {
     match ask(home, Request::Start { name: name.into() }, Some(START_WAIT)) {
         Err(c) => c,
         Ok(None) => {
-            println!("the supervisor is not running; '{name}' mounts when it starts (`extstore daemon`)");
+            println!(
+                "the supervisor is not running; '{name}' mounts when it starts \
+                 (`extstore agent install` starts it now and at every login)"
+            );
             ExitCode::SUCCESS
         }
         Ok(Some(Reply::Ok)) => {
@@ -601,9 +694,24 @@ pub fn status(a: StatusArgs) -> ExitCode {
         println!("{}", serde_json::to_string_pretty(&out).expect("status serializes"));
         return ExitCode::SUCCESS;
     }
+    let agent_path = agent::plist_path(&home);
+    let runs = agent::read_args(&agent_path)
+        .ok()
+        .and_then(|a| a.first().cloned())
+        .map(|exe| {
+            let missing = if Path::new(&exe).exists() { "" } else { ", which is missing: run `extstore agent install` again" };
+            format!(", runs {exe}{missing}")
+        })
+        .unwrap_or_default();
+    let agent_state = match (agent_path.exists(), agent::is_loaded()) {
+        (true, true) => format!("agent loaded{runs}"),
+        (true, false) => format!("agent installed but not loaded{runs}"),
+        (false, true) => "agent loaded but its plist is gone".to_string(),
+        (false, false) => "no agent: `extstore agent install` starts it at login".to_string(),
+    };
     match &live {
-        Some(_) => println!("supervisor: running"),
-        None => println!("supervisor: not running (start it with `extstore daemon`)"),
+        Some(_) => println!("supervisor: running ({agent_state})"),
+        None => println!("supervisor: not running ({agent_state})"),
     }
     if let Some(e) = &config_error {
         println!("config:     NOT APPLIED, the mounts run with the last valid one: {e}");

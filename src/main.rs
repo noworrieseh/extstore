@@ -59,8 +59,12 @@ enum Cmd {
     Mount(MountArgs),
     /// Take over a folder: move its contents into the internal copy, add it
     /// to config.toml and, if the supervisor is running, mount it.
-    #[command(alias = "setup")]
     Add(AddArgs),
+    /// `add`, plus installing and starting the LaunchAgent that runs the
+    /// supervisor at login, if it is not installed yet.
+    Setup(SetupArgs),
+    /// The LaunchAgent that runs the supervisor (`extstore daemon`) at login.
+    Agent(AgentArgs),
     /// Stop a mount and take it out of the config. By default its data is
     /// moved back into the mount point (internal copy plus everything only
     /// on the drive), so the folder is as it was before `add`.
@@ -182,6 +186,40 @@ pub struct AddArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct SetupArgs {
+    #[command(flatten)]
+    pub add: AddArgs,
+
+    /// Write the LaunchAgent but do not load it (no launchctl).
+    #[arg(long)]
+    pub no_load: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AgentArgs {
+    #[command(subcommand)]
+    pub cmd: AgentCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentCmd {
+    /// Write ~/Library/LaunchAgents/local.extstore.plist and load it.
+    Install {
+        /// Write it but do not load it.
+        #[arg(long)]
+        no_load: bool,
+    },
+    /// Unload it (the supervisor stops every mount) and delete it.
+    Uninstall {
+        /// Only delete the file; do not call launchctl.
+        #[arg(long)]
+        no_load: bool,
+    },
+    /// Restart the supervisor, e.g. after installing a new binary.
+    Restart,
+}
+
+#[derive(Args, Debug)]
 pub struct RemoveArgs {
     /// Name of the mount (see `extstore status`).
     pub name: String,
@@ -287,6 +325,8 @@ fn main() -> ExitCode {
         None => run_mount(cli.mount),
         Some(Cmd::Mount(a)) => run_mount(a),
         Some(Cmd::Add(a)) => manage::add(a),
+        Some(Cmd::Setup(a)) => manage::setup(a),
+        Some(Cmd::Agent(a)) => manage::agent(a),
         Some(Cmd::Remove(a)) => manage::remove(a),
         Some(Cmd::Start(a)) => manage::start(a),
         Some(Cmd::Stop(a)) => manage::stop(a),

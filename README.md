@@ -4,50 +4,119 @@ A macFUSE filesystem that keeps a directory (e.g. `~/.cache`) always
 available while storing its bulk on an external drive. See
 [DESIGN.md](DESIGN.md).
 
-**Status:** milestone 6 (all planned milestones done). Reads come from the internal tree, then the
+**Status:** milestone 11. Reads come from the internal tree, then the
 external drive while it is connected; changes land on the internal tree and
 are copied to the drive (right away, or when it is plugged back in).
 Deletes and renames made while the drive was away are applied to it when it
 returns. With `--max-local`, the least recently used files that are safely
 on the drive are removed from the internal copy to stay under the limit,
-and drive files that keep being read are copied back. `extstore setup`
-moves an existing folder in and installs a LaunchAgent that mounts it at
-login and restarts it if it crashes. Pinned files and folders (`extstore
-pin`, or the `org.extstore.pinned` xattr) always stay on the internal drive
-and do not count toward the limit.
+and drive files that keep being read are copied back. Pinned files and
+folders (`extstore pin`, or the `org.extstore.pinned` xattr) always stay on
+the internal drive and do not count toward the limit.
+
+Every mount is listed in one config file and run by one supervisor
+(`extstore daemon`), which a single LaunchAgent starts at login. Each mount
+is its own process, so one that crashes is restarted without touching the
+others.
 
 ## Commands
 
 ```sh
 extstore setup --external DIR [--max-local SIZE] [mount options] MOUNTPOINT
-extstore status [NAME]
-extstore remove NAME
+                                           # add, and install the LaunchAgent
+extstore add   --external DIR [--max-local SIZE] [mount options] MOUNTPOINT
+extstore remove NAME [--keep-data] [--delete-external]
+extstore start NAME | stop NAME [--force] | restart NAME
+extstore status [NAME] [--json]
+extstore reload                            # apply config.toml now
+extstore agent install | uninstall | restart   [--no-load]
 extstore pin PATH...                       # keep on the internal drive
 extstore unpin PATH...
 extstore pins [NAME|PATH] [--paths [-0] | --json | --prune]
-extstore [mount] [options] MOUNTPOINT      # mount directly (what the agent runs)
+extstore daemon                            # the supervisor (what the agent runs)
+extstore [mount] [options] -f MOUNTPOINT   # one mount by hand (what the supervisor runs)
 ```
 
-`setup` takes the same options as a mount, and:
+`add` takes the same options as a mount, and:
 
-1. refuses a mount point that is a file or already mounted;
+1. refuses a mount point that is a file or already mounted, and an entry
+   the config would not accept (a name in use, folders that overlap);
 2. if the mount point is a symlink (the usual way to put a folder on another
    drive), replaces it with an empty folder, and leaves the symlink's target
    alone;
 3. moves anything already in the folder into the internal copy and queues it
    for the drive;
-4. writes `~/Library/LaunchAgents/local.extstore.NAME.plist` (runs at login;
-   restarted by launchd if it exits abnormally; log in the state folder);
-5. loads it with `launchctl bootstrap gui/UID` (skip with `--no-load`; it
-   prints the command instead).
+4. adds a `[[mount]]` entry to `config.toml`;
+5. asks the supervisor to mount it, if it is running (skip with
+   `--no-start`).
 
-`status` lists each agent's mount point, whether it is mounted, whether the
-drive is connected, the size of the internal copy and the number of changes
-not yet on the drive. It only reads files; it does not ask launchd.
+`setup` does the same and then installs the LaunchAgent
+(`~/Library/LaunchAgents/local.extstore.plist`, running `extstore daemon`
+at login; restarted by launchd if it crashes) and loads it, unless it is
+already there (`--no-load` writes it without calling launchctl).
 
-`remove` unloads the agent (skip with `--no-load`), unmounts, and deletes
-the plist. The internal copy and the drive folder are left in place; the
-mount point becomes an ordinary empty folder.
+`remove` stops the mount and takes it out of the config. By default it puts
+the folder back the way it was before `add`: it first has every pending
+change written to the drive, then moves the internal copy back into the
+mount point and copies in the files that are only on the drive (with their
+extended attributes as the mount showed them). It refuses, and changes
+nothing, if the drive is not connected, files are open in the mount, or
+there is not room; if it is interrupted, running it again finishes the job.
+The drive folder is kept unless `--delete-external` is given. `--keep-data`
+(or `restore_on_remove = false`) leaves the data where it is and the mount
+point empty instead.
+
+`start` and `stop` also enable and disable the mount in the config; `stop`
+refuses a mount with files open unless `--force`. `restart` picks up a new
+binary after `make install` (`extstore agent restart` restarts the
+supervisor and every mount).
+
+`status` shows, per mount, the supervisor's view (state, pid, uptime, why
+it failed), whether it is mounted, whether the drive is connected, the size
+of the internal copy, the changes not yet on the drive, and pins. Without a
+running supervisor it reads the files.
+
+### The config file
+
+`~/Library/Application Support/extstore/config.toml`. `add`, `start`,
+`stop` and `remove` edit it (keeping comments); you can edit it too. The
+supervisor notices a change on its own (or on `extstore reload`, or SIGHUP)
+and touches only the mounts whose entry changed: new ones start, removed or
+disabled ones stop, ones whose mount options changed restart (a busy one
+stays up and is retried every 5 s). A file that does not parse or validate
+is not applied; `status` says why. Unknown keys are errors.
+
+```toml
+[supervisor]                  # optional
+log_max_size = "10M"          # rotate a log when it passes this size
+log_keep = 5                  # rotated files kept per log
+
+[defaults]                    # optional; any mount can override any of these
+min_free = "1G"
+evict_interval = 30
+promote_after = 2
+crash_loop_limit = 5          # crashes within crash_loop_window ...
+crash_loop_window = "10m"     # ... mark the mount failed
+restart_backoff_max = "5m"    # cap on the restart back-off (1 s, doubling)
+restore_on_remove = true      # remove moves the data back into the mount point
+
+[[mount]]
+name = "cache"                # optional; derived from the mount point
+mountpoint = "~/.cache"
+external = "/Volumes/External/cache"
+external_uuid = "..."         # optional; learned otherwise
+max_local = "20G"
+options = []                  # extra -o options
+enabled = true
+# local, state: optional overrides
+```
+
+### Logs
+
+Each mount logs to `state/extstore.log`; the supervisor to
+`supervisor.log` next to `config.toml` (and anything before its log opens
+to `supervisor.stderr`). The supervisor writes them all and rotates them by
+size (`log_max_size`, keeping `log_keep`).
 
 ### Pins
 
@@ -82,7 +151,7 @@ on either drive. From inside the mount, `xattr -p org.extstore.pins
 ~/.cache` lists them too. Pins follow paths: replacing a pinned file keeps
 the pin, renaming it through the mount moves the pin, and deleting it does
 not remove the pin. The commands find the mount from the path; for a mount
-outside the default location without an agent, pass `--state DIR`.
+outside the default location and not in the config, pass `--state DIR`.
 
 A mount also looks after itself:
 
@@ -92,7 +161,7 @@ A mount also looks after itself:
   running are moved into the internal copy (a file there replaces the
   internal one of the same name) and queued for the drive;
 * it refuses to mount over a non-empty folder it has never been mounted on,
-  so files are never hidden by accident (use `setup` for that).
+  so files are never hidden by accident (use `add` for that).
 
 ## Options
 
@@ -123,9 +192,11 @@ make uninstall
 ```
 
 `make install PREFIX=/usr/local` (or `BINDIR=...`) installs elsewhere;
-`DESTDIR` is honoured. A LaunchAgent runs the binary from the path it had
-when `extstore setup` ran, so run `setup` with the installed binary. A
-running mount keeps using the old build until it is restarted.
+`DESTDIR` is honoured. The LaunchAgent runs the binary from the path it had
+when `extstore setup` (or `agent install`) ran, so run it with the installed
+binary; `status` warns if that file has gone. Running mounts keep using the
+old build until `extstore restart NAME` (one mount) or `extstore agent
+restart` (everything).
 
 `build.rs` finds libfuse3 through pkg-config (adding
 `/usr/local/lib/pkgconfig` to the search path), generates bindings with
@@ -157,17 +228,21 @@ runs everything:
 
 | Suite | What it checks |
 |---|---|
-| unit tests (`src/`) | size/name/UUID parsing, path helpers, xattr name mapping, journal encoding/coalescing/persistence, eviction version check, promotion threshold, open-file table, pin rules (covering, add/remove, renames, file format, edits seen across processes), size formatting |
+| unit tests (`src/`) | config parsing, defaults and validation, config edits that keep comments, child command lines, protocol and control messages, the socket path for long homes, log rotation and the log thread, the restore (merge, drive-only copies, xattrs, resuming), the agent plist, size/name/UUID parsing, path helpers, xattr name mapping, journal encoding/coalescing/persistence, eviction version check, promotion threshold, open-file table, pin rules (covering, add/remove, renames, file format, edits seen across processes), size formatting |
 | `tests/external_drive.rs` | merged view, copy-up, in-place metadata, unlink/rename/rmdir; unplug and replug; forced eject with a file open; another volume at the drive's path (also after a restart); default Application Support layout and Time Machine exclusion |
 | `tests/fsx.rs` | fsx-style data integrity: random writes, reads, truncates, mmap reads, fsyncs and reopens checked against an in-memory model, on a new local file, on a file copied up from the drive, and random reads of a drive-only file |
 | `tests/write_back.rs` | changes reach a connected drive (files, dirs, symlinks, chmod, appends to drive files); a file renamed while open is written back under its new name; offline writes, deletes, renames and `rm -rf` applied on replug with stale drive copies hidden meanwhile; a drive-only directory renamed offline keeps its contents; the journal survives a restart; hard links (separate drive copies, the stale name healed before eviction); `RENAME_SWAP` and `RENAME_EXCL`; a change the drive keeps refusing is dropped after 5 attempts and healed later; a drive pulled out mid-copy leaves no temp file behind |
 | `tests/evict.rs` | the limit is kept and evicted files stay readable; least recently used goes first; files not yet on the drive are never evicted (and are once written back); open files are not evicted; drive files read twice are promoted and survive unplugging; no promotion without a limit; 4 writers and 4 readers under a 1 MB limit (thousands of evictions and promotions, every read checked); writers and readers under a 512 KB limit while the drive is force-ejected over and over; files missing from the drive (or stale there) are written back before they are evicted |
-| `tests/setup.rs` | `setup` moves an existing folder in, writes a valid agent, and the agent's own arguments mount it with the files reaching the drive; `status` and `remove`; a symlink to the drive replaced by a folder; refusing a file; refusing an unknown non-empty folder; files written while unmounted adopted (and winning); restart after `kill -9` clears the dead mount. Run with the fake home and `--no-load`, so launchd is never involved |
+| `tests/supervised.rs` | the child side of the supervisor protocol, driven through a socketpair: `ready`, drive and stats messages, `stop` (and `busy`), unknown messages, unmounting when the supervisor goes away (also while busy), exit codes 78 and 75 |
+| `tests/daemon.rs` | the supervisor: two mounts, a crashed child restarted and the other untouched, the crash-loop limit, a config error not retried, a disabled mount, log rotation, SIGTERM (also with a busy mount), the supervisor killed and replaced, one instance only, a bad config |
+| `tests/manage.rs` | `add` while running, `stop`/`start`/`restart` (busy, `--force`), `status --json`, `remove` putting everything back (internal copy, drive-only files, a pending delete, pins, xattrs), its refusals, `--keep-data`, `--delete-external`, an interrupted `remove` resumed and never remounted meanwhile |
+| `tests/reload.rs` | config edits picked up: added, changed (restart), supervisor-only (no restart), disabled, enabled, removed; a bad config not applied and `status` saying so; `extstore reload` and SIGHUP; a busy mount restarted once free; a failed mount retried when its entry changes |
+| `tests/setup.rs` | `add` moves an existing folder in and writes the config entry, and the supervisor mounts it with the files reaching the drive; `setup --no-load` writes the agent (one, running `extstore daemon`, with `HOME`); a symlink to the drive replaced by a folder; refusing a file and an entry that would break the config; refusing an unknown non-empty folder; files written while unmounted adopted (and winning); restart after `kill -9` clears the dead mount |
 | `tests/pins.rs` | pinned files are never evicted and not counted toward the limit, and count again once unpinned; the xattr values (`1`, `inherited`, the root's list) and that nothing is stored on backing files; pinning copies drive-only folders in, also when pinned while the drive is away; pins survive rename-over, move with renames, outlast deletes, and `--prune` drops them; the command and the xattr follow the same rules; the mount is found from a path with the default layout, also when not running; `--min-free` holds copy-in back; `XATTR_CREATE`/`XATTR_REPLACE`; drive files appearing under a pin are copied in when opened; copy-in is retried after a failure; a yank during copy-in leaves only complete files; listing several mounts, a folder, `status`'s pins line, `--prune` refused without the drive |
 | `tests/xattrs.rs` | `com.apple.*` names stored as `org.apple.*` and back, attribute changes written back (and removals), changes in place on drive-only files, the backing volume's own attributes and stray `org.extstore.*` ones hidden |
-| `tests/edge.rs` | FIFOs stay local; `statfs` reports the internal drive; `setup` refuses to move contents across volumes; a full internal drive fails writes with `ENOSPC` and the mount carries on |
+| `tests/edge.rs` | FIFOs stay local; `statfs` reports the internal drive; `add` refuses to move contents across volumes; a full internal drive fails writes with `ENOSPC` and the mount carries on |
 | `tests/stress.rs` | 8 concurrent workers (create, append, read, rename, unlink, mkdir/rmdir, readdir checked against per-worker models, plus reads of drive-only files) with the drive steady, and while it is force-ejected and re-attached under them; afterwards the drive must match every worker's model exactly. Also 8 threads racing to copy up the same file |
-| `tests/optin.rs` | only when asked: the FSKit backend (`EXTSTORE_TEST_FSKIT=1`, needs macFUSE's file system extension enabled), and a real LaunchAgent (`EXTSTORE_TEST_LAUNCHD=1`: loaded under a unique label, restarted after a crash, left stopped after a clean unmount, removed) |
+| `tests/optin.rs` | only when asked: the FSKit backend (`EXTSTORE_TEST_FSKIT=1`, needs macFUSE's file system extension enabled), and a real LaunchAgent for the supervisor (`EXTSTORE_TEST_LAUNCHD=1`: loaded under a label of its own, never `local.extstore`, with `HOME` in `testdata/`; it mounts, is restarted by launchd after a crash, `agent restart`, `agent uninstall` stops every mount) |
 
 Each mount test works in its own `testdata/<test>/` with its own disk image,
 so the tests run in parallel, and removes it afterwards. Mount tests skip
@@ -184,7 +259,13 @@ logs for them (target `progress`, debug level, e.g. "eviction pass done").
 | `EXTSTORE_STRESS_YANKS` (4) | forced ejects the stress workers must run through |
 | `EXTSTORE_TEST_FSKIT=1`, `EXTSTORE_TEST_LAUNCHD=1` | run the opt-in tests in `tests/optin.rs` |
 
-Two variables are read by the mount itself, for tests:
+The tests also run the CLI with `EXTSTORE_AGENT_LABEL` set to a label of
+their own, so `status` and `agent` never look at a real `local.extstore`.
+
+Some variables are read by extstore itself, for tests:
+`EXTSTORE_STATS_INTERVAL_MS` (10000) is how often a supervised mount sends
+`stats`, `EXTSTORE_TEST_RESTORE_FAIL_AFTER` stops `remove` after that many
+copied files,
 `EXTSTORE_PIN_RETRY_SECS` (60) is how long copy-in waits before trying
 again, and `EXTSTORE_TEST_WRITEBACK_PAUSE_MS` holds the first write-back copy on
 the drive under its temp name (until the drive goes away or the time is

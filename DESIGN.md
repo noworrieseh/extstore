@@ -200,8 +200,8 @@ xattr -p org.extstore.pins ~/.cache                                   # list, fr
   warning once, and tries again later. Writes are never blocked.
 * **Commands find the mount from the path**, by matching it against the
   mount point recorded in each known state folder (`state/mountpoint`):
-  mounts in the default location and mounts with an agent. Others need
-  `--state`. `state/mount-info` (written at each mount and by `setup`)
+  mounts in the default location and mounts in the config. Others need
+  `--state`. `state/mount-info` (written at each mount and by `add`)
   tells them the internal and external folders, the limit and
   `--min-free`.
 * **Listing.** `extstore pins` shows per pin its allocated size on the
@@ -233,21 +233,88 @@ xattr -p org.extstore.pins ~/.cache                                   # list, fr
   code does not change (`tests/optin.rs` runs a smoke test on it when
   asked).
 
-## Setup and the LaunchAgent
+## The supervisor, the config and the LaunchAgent
 
-`extstore setup` prepares the folder and writes
-`~/Library/LaunchAgents/local.extstore.NAME.plist`. Its ProgramArguments
-are the canonical path of the running binary followed by a complete mount
-command line (`--name`, any `--local`/`--state`, `--external`, the drive
-UUID if given, the limit and `--min-free` in bytes, `-o` options, `-f`,
-mount point), so
-the agent never depends on defaults that could change. RunAtLoad starts it
-at login; KeepAlive `{SuccessfulExit: false}` restarts it after a crash but
-not after a clean unmount (fuse_main returns 0), so `umount ~/.cache` stays
-unmounted until the next login or `launchctl kickstart`. stdout/stderr go
-to `state/extstore.log` with `RUST_LOG=info`. `status` reads the plist,
-the mount table, the drive folder and the journal; it never calls
-launchctl, so it works the same for agents that are not loaded.
+`src/daemon.rs`, `src/conf.rs`, `src/protocol.rs`, `src/supervised.rs`,
+`src/control.rs`, `src/manage.rs`, `src/logfile.rs`, `src/agent.rs`.
+
+**Config.** Every mount is a `[[mount]]` entry in
+`~/Library/Application Support/extstore/config.toml`, with `[defaults]`
+that any entry can override and `[supervisor]` log settings. The file is
+parsed whole and validated (unknown keys, duplicate names, mount points,
+internal and state folders that overlap) before anything uses it. The CLI
+edits it under `config.lock` with `toml_edit`, so comments and layout
+survive, and writes it with a rename.
+
+**Supervisor.** `extstore daemon` runs each enabled entry as a child,
+`extstore mount -f` with the entry's options on its command line, so a
+crash, a hang or a failed start in one mount touches no other. One `kqueue`
+loop on the main thread handles signals, child exits, child messages,
+control connections and a 250 ms tick for deadlines; a separate thread
+writes the logs, so nothing the loop does can leave a child's output pipe
+full and stall its file system. A second supervisor refuses to start
+(`supervisor.lock`).
+
+**Child protocol.** The child inherits one end of a socketpair as fd 3
+(`EXTSTORE_SUPERVISOR_FD`); both directions carry one JSON object per line.
+The child sends `ready` once mounted, its drive state when it changes, and
+`stats` every 10 s; it answers `stop` by unmounting itself (or `busy`) and
+`drain` once its journal is applied (or `drive-absent`). EOF means the
+supervisor is gone: the child moves its output to `state/extstore.log` and
+unmounts, retrying every 5 s while busy, so a new supervisor never finds an
+orphaned mount. Without the variable, `extstore mount` behaves as before.
+
+**Restart policy**, by how a child exited: 0 (a clean unmount) leaves it
+stopped; 78 (cannot start as configured) marks it failed until the entry
+changes or `start`; 75 (mount point still mounted or busy) retries with
+back-off; anything else is a crash, restarted after 1 s, doubling up to
+`restart_backoff_max`, and `crash_loop_limit` crashes within
+`crash_loop_window` mark it failed. A child that does not report `ready`
+within 30 s is terminated and counts as a crash. Stopping sends `stop`;
+after 10 s SIGTERM, after 15 s SIGKILL. On SIGTERM the supervisor stops
+every child that way and exits 0.
+
+**Reload.** The tick checks the config file's mtime, size and inode; once
+a change has been stable for 500 ms (or on SIGHUP, or `extstore reload`)
+the new config is compared with the running mounts. New entries start;
+removed or disabled ones stop; ones whose command line changed restart (a
+busy one stays up and the stop is retried every 5 s); changes only the
+supervisor uses (the crash policy, `restore_on_remove`) apply in place; a
+failed mount whose entry changed is tried again. A file that does not parse
+or validate is not applied, and `status` shows why.
+
+**Control socket.** `control.sock` next to the config (mode 0600, peer uid
+checked; in the per-user temp folder under a hashed name when the support
+folder's path is too long for a Unix socket). The CLI sends one request and
+waits for the reply: `status`, `start` (answered once mounted or failed),
+`stop` (once exited, or `busy`), `restart`, `drain`, `forget`, `reload`.
+Without a supervisor, commands change only the config, and `status` reads
+files.
+
+**Remove.** By default `remove` restores the folder: with the drive
+connected and room for the drive-only files (else it refuses and changes
+nothing), it has the child drain its journal, stops it, marks the entry
+`removing = true` (the supervisor never mounts such an entry), `rename`s
+the internal copy into the mount point, copies in drive files that have no
+local counterpart (temp name, then rename), and puts extended attributes
+back the way the mount showed them: stored `org.apple.X` becomes
+`com.apple.X`, the backing volume's own `com.apple.*` and any
+`org.extstore.*` go. Every step skips what is done, so running it again
+after an interruption finishes the job. Then the entry and the support
+folder are deleted; the drive folder stays unless `--delete-external`.
+
+**Logs.** Per mount `state/extstore.log`, the supervisor's
+`supervisor.log`, both written only by the supervisor and rotated by size
+(rename `x.log` → `x.log.1` …, keep `log_keep`). launchd's capture of the
+supervisor's own stderr goes to `supervisor.stderr`, rotated at start.
+
+**LaunchAgent.** One: `~/Library/LaunchAgents/local.extstore.plist`, running
+`<binary> daemon` with `HOME` set, RunAtLoad, and KeepAlive
+`{SuccessfulExit: false}`: launchd restarts the supervisor after a crash,
+not after a clean exit. `extstore setup` is `add` plus installing and
+loading it if needed; `extstore agent install | uninstall | restart`
+manage it directly (`restart` is `bootout`, which sends SIGTERM, then
+`bootstrap`).
 
 Mount points and the files under them:
 
@@ -263,7 +330,7 @@ Mount points and the files under them:
   not running (a launchd restart gap, or before login) and adopts them the
   same way. A non-empty folder that was never a mount point is refused, so
   a mistyped path cannot hide anything.
-* A daemon killed with SIGKILL leaves a dead mount (listed in the mount
+* A mount killed with SIGKILL leaves a dead mount (listed in the mount
   table, every access fails with ENXIO/ENOTCONN). On start, a mount point
   that is in the mount table but whose root fails with one of those errors
   is cleared with `unmount(MNT_FORCE)`; a mount that answers is never
@@ -283,13 +350,31 @@ Mount points and the files under them:
    dead-mount recovery. *(done)*
 6. **Pins**: `org.extstore.pinned`, `pin`/`unpin`/`pins`, copy-in with
    `--min-free`, pinned files outside the limit. *(done)*
+7. **Child protocol**: `extstore mount` under a supervisor (fd 3), and
+   exit codes 78 / 75 / 1. *(done)*
+8. **Supervisor**: `extstore daemon`, `config.toml`, the restart policy,
+   logs and rotation. *(done)*
+9. **Control socket and CLI**: `add`, `remove` (with the restore),
+   `start`/`stop`/`restart`, `status`; the per-mount agents went. *(done)*
+10. **Reload**: config edits, SIGHUP, `extstore reload`. *(done)*
+11. **Single agent**: `setup`, `agent install | uninstall | restart`. *(done)*
+12. **DiskArbitration** in the supervisor: drive events forwarded to the
+    mounts, and an eject held until in-flight copies finish.
+13. **Live limits**: `max_local` and the other limits changed without a
+    restart.
 
 ## Known gaps
 
 * The agent records the binary's path at setup time; moving or deleting
-  the binary breaks the agent until `setup` is run again.
-* Setup does not detect programs that have files open in the folder being
+  the binary breaks the agent until `extstore agent install` is run again
+  (`status` says so).
+* `add` does not detect programs that have files open in the folder being
   moved; quit them first.
+* A mount that is SIGKILLed while busy (a stop that escalated) leaves a
+  dead mount until its next start clears it; programs using it get
+  `ENXIO` meanwhile.
+* Changing `max_local` or another limit restarts the mount (milestone 13
+  makes them live).
 
 * Presence is polled once a second. DiskArbitration would report an eject
   before the volume goes away, which would close the window in which

@@ -1,5 +1,6 @@
-//! `extstore add` (alias `setup`) without a running supervisor, adopting
-//! files written while unmounted, and restarting after a crash.
+//! `extstore add` and `setup` without a running supervisor (`setup` with
+//! `--no-load`, so launchctl is never called), adopting files written while
+//! unmounted, and restarting after a crash.
 //!
 //! Everything runs with `HOME` pointed at `testdata/<test>/home`, so the
 //! config and every folder are inside the fixture; drives are disk images.
@@ -125,6 +126,40 @@ fn add_refuses_an_entry_that_would_break_the_config() {
     assert!(text.contains("overlap"), "{text}");
     assert_eq!(config_text(&fx), before);
     assert!(!inner.exists(), "nothing created for the refused mount");
+}
+
+#[test]
+fn setup_adds_and_writes_the_agent() {
+    let Some(fx) = Fixture::new("setup-agent") else { return };
+    let mp = fx.home.join(".cache");
+    let text = ok(&fx.cli(&["setup", "--no-load", "--external", fx.ext().to_str().unwrap(), mp.to_str().unwrap()]));
+    assert!(text.contains("mount 'cache' added"), "{text}");
+    assert!(text.contains("not loaded (--no-load)"), "{text}");
+    assert!(config_text(&fx).contains("name = \"cache\""));
+
+    // One agent, for the supervisor, with this HOME.
+    let plist = fx.home.join(format!("Library/LaunchAgents/{}.plist", fx.agent_label()));
+    assert!(std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&plist).status().unwrap().success());
+    let v = plist::Value::from_file(&plist).unwrap();
+    let d = v.as_dictionary().unwrap();
+    let args: Vec<&str> = d.get("ProgramArguments").unwrap().as_array().unwrap().iter().map(|a| a.as_string().unwrap()).collect();
+    assert!(args[0].ends_with("/extstore") && args[1..] == ["daemon"], "{args:?}");
+    let env = d.get("EnvironmentVariables").unwrap().as_dictionary().unwrap();
+    assert_eq!(env.get("HOME").unwrap().as_string(), Some(fx.home.to_str().unwrap()));
+    assert_eq!(d.get("Label").unwrap().as_string(), Some(fx.agent_label().as_str()));
+
+    // A second setup adds a second mount and leaves the agent as it is.
+    let other = fx.home.join("other");
+    let text = ok(&fx.cli(&["setup", "--no-load", "--external", fx.drive.join("other").to_str().unwrap(), other.to_str().unwrap()]));
+    assert!(!text.contains("installed") && !text.contains("updated"), "{text}");
+    assert!(config_text(&fx).contains("name = \"other\""));
+
+    let st = ok(&fx.cli(&["status"]));
+    assert!(st.contains("agent installed but not loaded, runs "), "{st}");
+
+    let text = ok(&fx.cli(&["agent", "uninstall", "--no-load"]));
+    assert!(text.contains("removed") && !plist.exists(), "{text}");
+    assert!(config_text(&fx).contains("name = \"cache\""), "the config is left alone");
 }
 
 #[test]

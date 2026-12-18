@@ -10,10 +10,10 @@
 #   make coverage        line coverage summary (cargo-llvm-cov)
 #   make clean
 #
-# LaunchAgents run the binary from the path it had when `extstore setup`
-# ran: run setup with the installed binary, and after `make install` restart
-# a mount (umount it and `launchctl kickstart gui/$(id -u)/local.extstore.NAME`)
-# to switch it to the new build.
+# The LaunchAgent runs the binary from the path it had when `extstore setup`
+# ran: run setup with the installed binary, and after `make install` run
+# `extstore agent restart` (or `extstore restart NAME` for one mount) to
+# switch to the new build.
 
 PREFIX  ?= $(HOME)/.local
 BINDIR  ?= $(PREFIX)/bin
