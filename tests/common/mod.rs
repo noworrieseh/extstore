@@ -408,6 +408,19 @@ impl Fixture {
     /// Run extstore with exactly `args` (e.g. a LaunchAgent's
     /// ProgramArguments minus the program) and wait for `mountpoint`.
     pub fn start_raw(&mut self, args: &[String], env: &[(&str, &Path)], log: &Path, mountpoint: &Path) {
+        self.start_raw_fd(args, env, log, mountpoint, None);
+    }
+
+    /// `start_raw`, optionally handing the mount `supervisor` as fd 3 with
+    /// `EXTSTORE_SUPERVISOR_FD=3`, as the supervisor does.
+    pub fn start_raw_fd(
+        &mut self,
+        args: &[String],
+        env: &[(&str, &Path)],
+        log: &Path,
+        mountpoint: &Path,
+        supervisor: Option<std::os::fd::RawFd>,
+    ) {
         assert!(self.daemon.is_none(), "extstore already running");
         self.log = log.to_path_buf();
         let logf = fs::File::create(log).unwrap();
@@ -424,6 +437,20 @@ impl Fixture {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        if let Some(fd) = supervisor {
+            use std::os::unix::process::CommandExt;
+            cmd.env("EXTSTORE_SUPERVISOR_FD", "3");
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // dup2 onto 3 clears close-on-exec on the copy.
+                    if libc::dup2(fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn().expect("spawn extstore");
         self.daemon = Some((child, mountpoint.to_path_buf()));
         let t0 = Instant::now();
@@ -435,6 +462,44 @@ impl Fixture {
             }
             sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Like `start_env`, under a fake supervisor: the mount gets one end of a
+    /// socketpair as fd 3, and the test talks to it through the other.
+    pub fn start_supervised(&mut self, extra: &[&str], env: &[(&str, &Path)]) -> Supervisor {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let (local, state, ext, mnt, log) =
+            (self.local.clone(), self.state.clone(), self.ext(), self.mnt.clone(), self.log.clone());
+        let mut args: Vec<String> = [
+            "--name", "test",
+            "--local", local.to_str().unwrap(),
+            "--state", state.to_str().unwrap(),
+            "--external", ext.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args.push("-f".into());
+        args.push(mnt.to_str().unwrap().into());
+        use std::os::fd::AsRawFd;
+        self.start_raw_fd(&args, env, &log, &mnt, Some(theirs.as_raw_fd()));
+        drop(theirs);
+        Supervisor::new(ours)
+    }
+
+    /// Wait for the daemon to exit and return its status.
+    pub fn wait_status(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let (c, _) = self.daemon.as_mut()?;
+        let t0 = Instant::now();
+        while t0.elapsed() < timeout {
+            if let Ok(Some(s)) = c.try_wait() {
+                self.daemon = None;
+                return Some(s);
+            }
+            sleep(Duration::from_millis(50));
+        }
+        None
     }
 
     /// Start with the standard test layout: local/, state/, drive/cache, mnt/.
@@ -634,6 +699,77 @@ impl Fixture {
             fs::read_to_string(self.state.join("journal.log")).unwrap_or_default(),
             self.log_text()
         );
+    }
+}
+
+/// The test's end of a mount's supervisor socket.
+pub struct Supervisor {
+    stream: Option<std::os::unix::net::UnixStream>,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+}
+
+impl Supervisor {
+    fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        let reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        Supervisor { stream: Some(stream), reader }
+    }
+
+    /// Send one raw line (a newline is added).
+    pub fn send(&mut self, json: &str) {
+        use std::io::Write;
+        let s = self.stream.as_mut().expect("socket closed");
+        s.write_all(format!("{json}\n").as_bytes()).unwrap();
+    }
+
+    /// Next message, or None on EOF or timeout.
+    pub fn recv(&mut self, timeout: Duration) -> Option<serde_json::Value> {
+        use std::io::BufRead;
+        self.reader.get_ref().set_read_timeout(Some(timeout)).unwrap();
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad line {line:?}: {e}"))),
+        }
+    }
+
+    /// Skip messages until one with `msg == kind` arrives; panics after 30 s.
+    pub fn expect(&mut self, kind: &str) -> serde_json::Value {
+        self.expect_any(&[kind])
+    }
+
+    /// Skip messages until one whose `msg` is any of `kinds` arrives.
+    /// `drive` and `stats` are skipped unless asked for.
+    pub fn expect_any(&mut self, kinds: &[&str]) -> serde_json::Value {
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        while t0.elapsed() < Duration::from_secs(30) {
+            if let Some(m) = self.recv(Duration::from_secs(1)) {
+                if kinds.iter().any(|k| m["msg"] == *k) {
+                    return m;
+                }
+                seen.push(m);
+            }
+        }
+        panic!("none of {kinds:?}; saw {seen:?}");
+    }
+
+    /// Skip messages until a `drive` message with `present` arrives.
+    pub fn expect_drive(&mut self, present: bool) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(30) {
+            let m = self.expect("drive");
+            if m["present"] == present {
+                return;
+            }
+        }
+        panic!("no drive present={present} message");
+    }
+
+    /// Close our end: the mount sees EOF, as if the supervisor died.
+    pub fn close(&mut self) {
+        if let Some(s) = self.stream.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 

@@ -188,6 +188,7 @@ unsafe extern "C" fn op_init(conn: *mut fuse_conn_info, cfg: *mut fuse_config) -
                 .expect("spawning promoter");
         }
     }
+    crate::supervised::mounted();
     ptr::null_mut()
 }
 

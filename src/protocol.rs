@@ -1,0 +1,108 @@
+//! Messages between the supervisor (`extstore daemon`) and a mount it runs
+//! as a child (`extstore mount -f`).
+//!
+//! The child inherits one end of a `socketpair(AF_UNIX, SOCK_STREAM)` and
+//! finds its number in `EXTSTORE_SUPERVISOR_FD`. Both directions carry one
+//! JSON object per line, tagged by `"msg"`. EOF on the socket means the
+//! other side is gone. A side that receives a message it does not know
+//! answers `error` (child) or logs it (supervisor), so either can be newer
+//! than the other.
+
+use serde::{Deserialize, Serialize};
+
+/// Environment variable naming the inherited socket's file descriptor.
+pub const FD_ENV: &str = "EXTSTORE_SUPERVISOR_FD";
+
+/// Exit status: the mount cannot start as configured (sysexits `EX_CONFIG`).
+/// A supervisor does not retry it until the configuration changes.
+pub const EXIT_CONFIG: u8 = 78;
+/// Exit status: try again later, e.g. the mount point is still mounted or
+/// busy (sysexits `EX_TEMPFAIL`). A supervisor retries with back-off.
+pub const EXIT_TEMPFAIL: u8 = 75;
+
+/// Child to supervisor.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "msg", rename_all = "kebab-case")]
+pub enum FromChild {
+    /// The mount is live.
+    Ready {
+        mountpoint: String,
+        /// The drive's volume UUID, once pinned or learned.
+        external_uuid: Option<String>,
+    },
+    /// The external drive became usable (`true`) or went away (`false`).
+    Drive { present: bool },
+    /// Sent periodically.
+    Stats {
+        journal_pending: u64,
+        /// Allocated bytes of the internal copy at the last eviction pass;
+        /// `None` without `--max-local` (nothing measures it then).
+        local_bytes: Option<u64>,
+    },
+    /// Reply: done.
+    Ok,
+    /// Reply to `stop`: the mount point is busy (files are open).
+    Busy,
+    /// Reply: the request failed or was not understood.
+    Error { message: String },
+}
+
+/// Supervisor to child.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "msg", rename_all = "kebab-case")]
+pub enum ToChild {
+    /// Unmount and exit 0; answered `ok` once unmounted, or `busy`.
+    Stop,
+}
+
+/// One message as a line, newline included.
+pub fn encode<T: Serialize>(m: &T) -> String {
+    let mut s = serde_json::to_string(m).expect("protocol messages always serialize");
+    s.push('\n');
+    s
+}
+
+/// Parse one line (with or without its newline).
+pub fn decode<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T, String> {
+    serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format() {
+        assert_eq!(encode(&ToChild::Stop), "{\"msg\":\"stop\"}\n");
+        assert_eq!(encode(&FromChild::Busy), "{\"msg\":\"busy\"}\n");
+        assert_eq!(encode(&FromChild::Drive { present: true }), "{\"msg\":\"drive\",\"present\":true}\n");
+        assert_eq!(
+            encode(&FromChild::Stats { journal_pending: 3, local_bytes: None }),
+            "{\"msg\":\"stats\",\"journal_pending\":3,\"local_bytes\":null}\n"
+        );
+    }
+
+    #[test]
+    fn round_trip() {
+        let all = [
+            FromChild::Ready { mountpoint: "/Users/u/.cache".into(), external_uuid: Some("6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into()) },
+            FromChild::Ready { mountpoint: "/x".into(), external_uuid: None },
+            FromChild::Drive { present: false },
+            FromChild::Stats { journal_pending: 0, local_bytes: Some(1 << 30) },
+            FromChild::Ok,
+            FromChild::Busy,
+            FromChild::Error { message: "unknown message".into() },
+        ];
+        for m in all {
+            assert_eq!(decode::<FromChild>(&encode(&m)).unwrap(), m);
+        }
+        assert_eq!(decode::<ToChild>(&encode(&ToChild::Stop)).unwrap(), ToChild::Stop);
+    }
+
+    #[test]
+    fn unknown_or_bad_lines() {
+        assert!(decode::<ToChild>("{\"msg\":\"set-limits\",\"max_local\":1}").is_err());
+        assert!(decode::<ToChild>("not json").is_err());
+        assert!(decode::<FromChild>("{}").is_err());
+    }
+}

@@ -12,6 +12,8 @@ mod lru;
 mod ops;
 mod pincmd;
 mod pins;
+mod protocol;
+mod supervised;
 mod union;
 mod writeback;
 
@@ -239,14 +241,31 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The mount cannot start as configured; retrying will not help.
+fn fail_config(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("extstore: {msg}");
+    ExitCode::from(protocol::EXIT_CONFIG)
+}
+
+/// The mount cannot start yet (mount point busy or still mounted).
+fn fail_later(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("extstore: {msg}");
+    ExitCode::from(protocol::EXIT_TEMPFAIL)
+}
+
 fn run_mount(cli: MountArgs) -> ExitCode {
+    // Before anything starts a thread: it edits the environment.
+    let supervisor_fd = match supervised::take_fd() {
+        Ok(fd) => fd,
+        Err(e) => return fail_config(e),
+    };
     let home = match commands::home() {
         Ok(h) => h,
-        Err(e) => return fail(e),
+        Err(e) => return fail_config(e),
     };
     let mp = match commands::absolute(cli.mountpoint()) {
         Ok(p) => p,
-        Err(e) => return fail(format!("{}: {e}", cli.mountpoint().display())),
+        Err(e) => return fail_config(format!("{}: {e}", cli.mountpoint().display())),
     };
     match commands::mount_state(&mp) {
         MountState::NotMounted => {}
@@ -255,26 +274,26 @@ fn run_mount(cli: MountArgs) -> ExitCode {
             // restarted us).
             match commands::clear_stale(&mp) {
                 Ok(()) => log::warn!("cleared a dead mount at {} left by an earlier run", mp.display()),
-                Err(e) => return fail(format!("{} is a dead mount and cannot be cleared: {e}", mp.display())),
+                Err(e) => return fail_later(format!("{} is a dead mount and cannot be cleared: {e}", mp.display())),
             }
         }
-        MountState::Live(from) => return fail(format!("{} is already mounted ({from})", mp.display())),
+        MountState::Live(from) => return fail_later(format!("{} is already mounted ({from})", mp.display())),
     }
     let mountpoint = match mp.canonicalize() {
         Ok(p) if p.is_dir() => p,
-        _ => return fail(format!("mount point {} is not a directory", cli.mountpoint().display())),
+        _ => return fail_config(format!("mount point {} is not a directory", cli.mountpoint().display())),
     };
     let p = commands::resolve(&cli, &home, mountpoint.clone());
     let name = p.name.clone();
 
     for dir in [&p.local, &p.state] {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            return fail(format!("cannot create {}: {e}", dir.display()));
+            return fail_config(format!("cannot create {}: {e}", dir.display()));
         }
     }
     let local_c = p.local.canonicalize().unwrap_or_else(|_| p.local.clone());
     if local_c.starts_with(&mountpoint) || mountpoint.starts_with(&local_c) {
-        return fail("the local directory and the mount point must not contain each other");
+        return fail_config("the local directory and the mount point must not contain each other");
     }
     if p.default_local {
         // Cached bulk data does not belong in hourly backups; the state
@@ -288,7 +307,7 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     let non_empty = std::fs::read_dir(&mountpoint).map(|mut d| d.next().is_some()).unwrap_or(false);
     let known = commands::is_known_mountpoint(&p.state, &mountpoint);
     if non_empty && !known {
-        return fail(format!(
+        return fail_config(format!(
             "{} is not empty; use `extstore setup` to move its contents in, or empty it",
             mountpoint.display()
         ));
@@ -307,7 +326,12 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     );
 
     if cli.max_local.is_some() && cli.external.is_none() {
-        return fail("--max-local needs --external (evicted files must have somewhere to live)");
+        return fail_config("--max-local needs --external (evicted files must have somewhere to live)");
+    }
+    if let Some(fd) = supervisor_fd
+        && let Err(e) = supervised::attach(fd, &mountpoint, &p.state.join("extstore.log"))
+    {
+        return fail(format!("supervisor socket: {e}"));
     }
     let cache = lru::Cache::new(
         cli.max_local,
@@ -317,7 +341,7 @@ fn run_mount(cli: MountArgs) -> ExitCode {
     let pins = pins::Pins::open(&p.state, cli.min_free);
     let fs_state = match fs::ExtStore::new(&p.local, cli.external.as_deref(), cli.external_uuid, &p.state, cache, pins) {
         Ok(s) => s,
-        Err(e) => return fail(format!("local dir {}: {e}", p.local.display())),
+        Err(e) => return fail_config(format!("local dir {}: {e}", p.local.display())),
     };
     if non_empty {
         match commands::adopt_into_local(&mountpoint, &p.local, fs_state.journal.as_ref()) {

@@ -110,6 +110,11 @@ impl External {
         self.present.load(Ordering::Acquire)
     }
 
+    /// The drive's volume UUID, if pinned or learned.
+    pub fn expected_uuid(&self) -> Option<[u8; 16]> {
+        *self.expected.lock().unwrap()
+    }
+
     /// Backing path on the external drive, if it is currently present.
     pub fn path(&self, rel: &[u8]) -> Option<CString> {
         if self.is_present() { join(&self.root_bytes, rel).ok() } else { None }
@@ -157,6 +162,9 @@ impl External {
             && let Some(f) = self.on_lost.get()
         {
             f();
+        }
+        if was != present {
+            crate::supervised::drive_changed(present);
         }
 
         let mut last = self.last.lock().unwrap();
