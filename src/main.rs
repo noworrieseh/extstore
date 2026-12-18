@@ -1,13 +1,16 @@
 mod adopt;
 mod agent;
 mod commands;
+mod conf;
 mod config;
+mod daemon;
 mod darwin;
 mod external;
 mod fs;
 mod fuse_sys;
 mod handle;
 mod journal;
+mod logfile;
 mod lru;
 mod ops;
 mod pincmd;
@@ -68,6 +71,16 @@ enum Cmd {
     /// List pins: their size on the internal drive and what is still to be
     /// copied in from the external drive.
     Pins(PinsArgs),
+    /// Run the supervisor: mount everything in config.toml, each as its own
+    /// process, and restart mounts that crash (what the LaunchAgent runs).
+    Daemon(DaemonArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    /// Configuration file [default: ~/Library/Application Support/extstore/config.toml].
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -222,9 +235,14 @@ pub fn exclude_from_backups(dir: &Path) {
 }
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
+    if let Some(Cmd::Daemon(a)) = cli.cmd {
+        // The supervisor sets up its own (rotated) log.
+        return daemon::run(a);
+    }
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     match cli.cmd {
+        Some(Cmd::Daemon(_)) => unreachable!(),
         None => run_mount(cli.mount),
         Some(Cmd::Mount(a)) => run_mount(a),
         Some(Cmd::Setup(a)) => commands::setup(a),
