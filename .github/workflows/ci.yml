@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # GitHub's macOS runners cannot load the macFUSE kernel extension or enable
+  # its FSKit extension, so tests that mount skip themselves; they still
+  # compile. Run the full suite locally with `make test`.
+  EXTSTORE_SKIP_MOUNT_TESTS: "1"
+
+jobs:
+  build-test:
+    name: Build, lint and test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install macFUSE (libfuse3 headers and library)
+        run: |
+          brew install --cask macfuse
+          brew list pkgconf >/dev/null 2>&1 || brew install pkgconf
+          pkg-config --with-path=/usr/local/lib/pkgconfig --modversion fuse3
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --locked --all-targets
+
+      - name: Test
+        run: cargo test --locked --no-fail-fast

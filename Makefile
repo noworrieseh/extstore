@@ -4,6 +4,7 @@
 #   make test            all tests (unit + mount tests; needs macFUSE)
 #   make test-unit       unit tests only
 #   make test-NAME       one suite, e.g. make test-pins, make test-evict
+#   make universal       release build for arm64 + x86_64 (target/universal/extstore)
 #   make install         copy the binary to $(BINDIR) (default ~/.local/bin)
 #   make uninstall       remove it again
 #   make lint            clippy
@@ -30,7 +31,7 @@ CARGO_PROFILE :=
 endif
 BIN := target/$(if $(filter release,$(PROFILE)),release,debug)/extstore
 
-.PHONY: all build debug test test-unit lint coverage coverage-html install uninstall clean help
+.PHONY: all build universal debug test test-unit lint coverage coverage-html install uninstall clean help
 
 all: build
 
@@ -39,6 +40,17 @@ build:
 
 debug:
 	$(CARGO) build
+
+# Needs `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+# macFUSE's libfuse3 is already universal, so pkg-config may "cross" here.
+universal:
+	PKG_CONFIG_ALLOW_CROSS=1 $(CARGO) build --release --locked --target aarch64-apple-darwin
+	PKG_CONFIG_ALLOW_CROSS=1 $(CARGO) build --release --locked --target x86_64-apple-darwin
+	mkdir -p target/universal
+	lipo -create -output target/universal/extstore \
+		target/aarch64-apple-darwin/release/extstore \
+		target/x86_64-apple-darwin/release/extstore
+	lipo -info target/universal/extstore
 
 test:
 	$(CARGO) test
@@ -73,4 +85,4 @@ clean:
 	$(CARGO) clean
 
 help:
-	sed -n '2,12s/^# \{0,1\}//p' $(MAKEFILE_LIST)
+	sed -n '2,13s/^# \{0,1\}//p' $(MAKEFILE_LIST)

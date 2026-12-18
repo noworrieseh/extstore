@@ -1,5 +1,7 @@
 # extstore
 
+[![CI](https://github.com/noworrieseh/extstore/actions/workflows/ci.yml/badge.svg)](https://github.com/noworrieseh/extstore/actions/workflows/ci.yml)
+
 A macFUSE filesystem that keeps a directory (e.g. `~/.cache`) always
 available while storing its bulk on an external drive. See
 [DESIGN.md](DESIGN.md).
@@ -187,10 +189,24 @@ A mount also looks after itself:
 * macFUSE 5.x (provides libfuse3 at `/usr/local/lib`, `/usr/local/include/fuse3`)
 * Rust (stable) and the Xcode command line tools (bindgen uses libclang)
 
+## Install a release
+
+Each [release](https://github.com/noworrieseh/extstore/releases) has a
+universal binary (Apple Silicon and Intel) with a SHA-256 checksum. Install
+macFUSE first, then:
+
+```sh
+tar xzf extstore-VERSION-macos-universal.tar.gz
+install -m 755 extstore-VERSION-macos-universal/extstore ~/.local/bin/
+xattr -d com.apple.quarantine ~/.local/bin/extstore 2>/dev/null   # if downloaded with a browser
+extstore setup --external /Volumes/External/cache --max-local 20G ~/.cache
+```
+
 ## Build
 
 ```sh
 make                 # cargo build --release
+make universal       # arm64 + x86_64 in one binary: target/universal/extstore
 make test            # everything (see Testing); make test-unit, make test-pins, ...
 make install         # target/release/extstore -> ~/.local/bin/extstore
 make uninstall
@@ -202,6 +218,24 @@ when `extstore setup` (or `agent install`) ran, so run it with the installed
 binary; `status` warns if that file has gone. Running mounts keep using the
 old build until `extstore restart NAME` (one mount) or `extstore agent
 restart` (everything).
+
+## Continuous integration and releases
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull
+request: clippy with warnings as errors, a build of every target, and the
+tests. GitHub's macOS runners cannot load macFUSE, so the tests that mount
+skip themselves there (`EXTSTORE_SKIP_MOUNT_TESTS=1`); run `make test`
+locally before a release.
+
+`.github/workflows/release.yml` runs when a `vX.Y.Z` tag is pushed. It checks
+that the tag matches the version in `Cargo.toml`, runs the tests, builds the
+universal binary, and publishes a GitHub release with
+`extstore-X.Y.Z-macos-universal.tar.gz` and its `.sha256`. To release:
+
+```sh
+# bump version in Cargo.toml, commit, then
+git tag v0.2.0 && git push origin main v0.2.0
+```
 
 `build.rs` finds libfuse3 through pkg-config (adding
 `/usr/local/lib/pkgconfig` to the search path), generates bindings with
