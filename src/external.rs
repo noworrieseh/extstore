@@ -46,6 +46,9 @@ pub struct External {
     present: AtomicBool,
     /// Called (from the monitor thread) when the drive stops being usable.
     on_lost: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Between probes of the monitor thread (slower when the supervisor
+    /// reports volume changes; see `set_poll_interval`).
+    poll_ms: std::sync::atomic::AtomicU64,
 }
 
 impl External {
@@ -86,6 +89,7 @@ impl External {
             last: Mutex::new(None),
             present: AtomicBool::new(false),
             on_lost: OnceLock::new(),
+            poll_ms: std::sync::atomic::AtomicU64::new(1000),
         }
     }
 
@@ -200,15 +204,26 @@ impl External {
     /// fuse_main has daemonised (i.e. from `init`), since fork() does not
     /// carry threads over.
     pub fn start_monitor(&'static self, interval: Duration) {
+        self.set_poll_interval(interval);
         std::thread::Builder::new()
             .name("extstore-external".into())
             .spawn(move || {
                 loop {
                     self.refresh();
-                    std::thread::sleep(interval);
+                    // In short steps, so a shorter interval applies at once.
+                    let mut slept = Duration::ZERO;
+                    while slept < Duration::from_millis(self.poll_ms.load(Ordering::Relaxed)) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        slept += Duration::from_millis(250);
+                    }
                 }
             })
             .expect("spawning external drive monitor");
+    }
+
+    /// How often the monitor thread probes the drive.
+    pub fn set_poll_interval(&self, interval: Duration) {
+        self.poll_ms.store(interval.as_millis().max(250) as u64, Ordering::Relaxed);
     }
 }
 

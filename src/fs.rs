@@ -37,6 +37,10 @@ pub struct ExtStore {
     /// the next access is a fresh lookup (ENOENT) rather than a
     /// revalidation of a cached vnode, which macFUSE reports as ENXIO.
     external_seen: Mutex<HashSet<Vec<u8>>>,
+    /// Write-back starts no new copy before this (an eject is coming).
+    pub(crate) writeback_hold: Mutex<Option<std::time::Instant>>,
+    /// A write-back entry is being applied to the drive right now.
+    pub(crate) writing_back: std::sync::atomic::AtomicBool,
 }
 
 static FS: OnceLock<ExtStore> = OnceLock::new();
@@ -109,6 +113,8 @@ impl ExtStore {
             state_dir: state_dir.to_path_buf(),
             tmp_seq: AtomicU64::new(0),
             external_seen: Mutex::new(HashSet::new()),
+            writeback_hold: Mutex::new(None),
+            writing_back: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

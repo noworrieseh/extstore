@@ -845,16 +845,30 @@ impl Daemon {
 
     /// Start with whatever config is (or is not) there.
     pub fn spawn(fx: &Fixture, rust_log: &str) -> Daemon {
+        Self::spawn_env(fx, rust_log, &[])
+    }
+
+    /// `start` with extra environment (the mounts inherit it).
+    pub fn start_env(fx: &Fixture, config: &str, rust_log: &str, env: &[(&str, &str)]) -> Daemon {
+        let support = support(fx);
+        fs::create_dir_all(&support).unwrap();
+        fs::write(support.join("config.toml"), config).unwrap();
+        Self::spawn_env(fx, rust_log, env)
+    }
+
+    pub fn spawn_env(fx: &Fixture, rust_log: &str, env: &[(&str, &str)]) -> Daemon {
         let stderr = fx.root.join("daemon.stderr");
         let f = fs::OpenOptions::new().create(true).append(true).open(&stderr).unwrap();
-        let child = Command::new(BIN)
-            .arg("daemon")
+        let mut cmd = Command::new(BIN);
+        cmd.arg("daemon")
             .env("HOME", &fx.home)
             .env("RUST_LOG", rust_log)
             .stdout(f.try_clone().unwrap())
-            .stderr(f)
-            .spawn()
-            .expect("spawn extstore daemon");
+            .stderr(f);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("spawn extstore daemon");
         Daemon { child: Some(child), support: support(fx), home: fx.home.clone(), stderr }
     }
 

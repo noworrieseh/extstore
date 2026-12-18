@@ -30,6 +30,14 @@ use crate::protocol::{self, FD_ENV, FromChild, ToChild};
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 /// Between unmount attempts after the supervisor went away.
 const ORPHAN_RETRY: Duration = Duration::from_secs(5);
+/// Drive polling once the supervisor reports volume changes itself.
+const WATCHED_POLL: Duration = Duration::from_secs(10);
+/// How long write-back holds off after `prepare-eject` (the eject usually
+/// takes the drive away well before).
+const EJECT_HOLD: Duration = Duration::from_secs(10);
+/// How long `prepare-eject` waits for a copy in progress. The supervisor
+/// must answer DiskArbitration quickly, so this stays under its 2 s.
+const EJECT_WAIT: Duration = Duration::from_millis(1800);
 
 struct Link {
     out: Mutex<File>,
@@ -191,10 +199,55 @@ fn handle(line: &str) {
                 .spawn(|| send(&drain()))
                 .expect("spawning drain");
         }
+        Ok(ToChild::DriveWatch) => {
+            if let Some(ext) = fs::get().external.as_ref() {
+                log::info!("the supervisor reports volume changes; checking the drive every {}s otherwise", WATCHED_POLL.as_secs());
+                ext.set_poll_interval(WATCHED_POLL);
+            }
+        }
+        Ok(ToChild::DriveChanged { uuid }) => {
+            if let Some(ext) = fs::get().external.as_ref()
+                && ext.expected_uuid().is_none_or(|u| fmt_uuid(&u) == uuid)
+            {
+                log::debug!(target: "progress", "drive-changed from the supervisor");
+                ext.refresh();
+            }
+        }
+        Ok(ToChild::PrepareEject { uuid }) => {
+            std::thread::Builder::new()
+                .name("extstore-eject".into())
+                .spawn(move || {
+                    prepare_eject(&uuid);
+                    send(&FromChild::EjectOk);
+                })
+                .expect("spawning eject");
+        }
         Err(e) => {
             log::warn!("ignoring message from the supervisor: {e}: {}", line.trim_end());
             send(&FromChild::Error { message: format!("not understood: {e}") });
         }
+    }
+}
+
+/// The drive is about to be ejected: hold write-back (no new copies for
+/// `EJECT_HOLD`, or until the drive is gone) and wait, up to
+/// `EJECT_WAIT`, for the entry being applied to finish, so no half-copied
+/// temp file is left on the drive.
+fn prepare_eject(uuid: &str) {
+    let fs = fs::get();
+    let Some(ext) = fs.external.as_ref() else { return };
+    if ext.expected_uuid().is_some_and(|u| fmt_uuid(&u) != uuid) {
+        return;
+    }
+    *fs.writeback_hold.lock().unwrap() = Some(std::time::Instant::now() + EJECT_HOLD);
+    let t0 = std::time::Instant::now();
+    while fs.writing_back.load(Ordering::Acquire) && t0.elapsed() < EJECT_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if fs.writing_back.load(Ordering::Acquire) {
+        log::warn!("the drive is being ejected while a copy to it is still running");
+    } else {
+        log::info!("the drive is being ejected; write-back paused, nothing in flight");
     }
 }
 

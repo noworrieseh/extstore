@@ -290,9 +290,22 @@ impl ExtStore {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
+            if self.writeback_hold.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t) {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            self.writing_back.store(true, Ordering::Release);
+            // An eject may have been announced between the check and now:
+            // `prepare_eject` sees `writing_back` and waits for this entry.
+            if self.writeback_hold.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t) {
+                self.writing_back.store(false, Ordering::Release);
+                continue;
+            }
             self.clean_stale_temp();
             log::debug!(target: "progress", "applying {op:?}");
-            match self.apply(&op) {
+            let result = self.apply(&op);
+            self.writing_back.store(false, Ordering::Release);
+            match result {
                 Ok(()) => {
                     log::debug!("wrote back {op:?}");
                     journal.done(id);

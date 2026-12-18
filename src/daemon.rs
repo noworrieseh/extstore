@@ -37,6 +37,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conf::{self, Config, MountConf};
+use crate::diskarb;
+use crate::external::fmt_uuid;
 use crate::control::{self, MountStatus, Reply, Request};
 use crate::logfile::{self, LogPump, RotatingFile, SharedLog};
 use crate::protocol::{self, EXIT_CONFIG, EXIT_TEMPFAIL, FD_ENV, FromChild, ToChild};
@@ -112,6 +114,17 @@ struct Kid {
     waiters: Vec<(u64, Wait)>,
     /// No longer in the config: dropped once its process has exited.
     gone: bool,
+    /// Its drive's volume UUID, as its `ready` reported it.
+    uuid: Option<String>,
+}
+
+/// An eject DiskArbitration is waiting to approve.
+struct PendingEject {
+    uuid: String,
+    done: std::sync::mpsc::SyncSender<()>,
+    /// Mounts on that volume that have not answered `eject-ok` yet.
+    waiting: Vec<String>,
+    deadline: Instant,
 }
 
 impl Kid {
@@ -126,6 +139,7 @@ impl Kid {
             stats: None,
             waiters: Vec::new(),
             gone: false,
+            uuid: None,
         }
     }
 }
@@ -154,6 +168,9 @@ struct Supervisor {
     pending_stamp: Option<(Option<Stamp>, Instant)>,
     /// Why the file on disk is not the config in effect.
     config_error: Option<String>,
+    /// DiskArbitration events and their wake-up pipe, if watching works.
+    da: Option<(std::sync::mpsc::Receiver<diskarb::Event>, OwnedFd)>,
+    ejects: Vec<PendingEject>,
 }
 
 /// What identifies a version of the config file: (mtime s, ns, size, inode).
@@ -290,6 +307,23 @@ pub fn run(args: DaemonArgs) -> ExitCode {
     if let Err(e) = watch_read(&kq, listener.as_raw_fd()) {
         return fail(1, format!("kqueue: {e}"));
     }
+    // Without it the mounts simply keep polling their drives every second
+    // (`EXTSTORE_TEST_NO_DISKARB` turns it off, for tests).
+    let da = match std::env::var_os("EXTSTORE_TEST_NO_DISKARB").map_or_else(diskarb::start, |_| {
+        Err(io::Error::other("turned off by EXTSTORE_TEST_NO_DISKARB"))
+    }) {
+        Ok((rx, wake)) => match watch_read(&kq, wake.as_raw_fd()) {
+            Ok(()) => Some((rx, wake)),
+            Err(e) => {
+                log::warn!("not watching volumes: kqueue: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            log::warn!("not watching volumes (DiskArbitration): {e}");
+            None
+        }
+    };
 
     log::info!(
         "supervisor started (pid {}), config {}, {} mount(s)",
@@ -329,6 +363,8 @@ pub fn run(args: DaemonArgs) -> ExitCode {
         config_stamp,
         pending_stamp: None,
         config_error: None,
+        da,
+        ejects: Vec::new(),
     };
     sup.run_loop();
     let _ = std::fs::remove_file(&sup.socket_path);
@@ -403,6 +439,7 @@ impl Supervisor {
     fn tick(&mut self) {
         self.reap();
         self.drop_gone();
+        self.eject_deadlines();
         if !self.shutting_down {
             self.check_config_file();
         }
@@ -566,6 +603,7 @@ impl Supervisor {
         let name = self.kids[i].conf.name.clone();
         let how = describe(status);
         log::info!("'{name}' exited ({how}) after {}s", ran.as_secs());
+        self.eject_answered(&name);
         self.kids[i].drive = None;
         self.kids[i].stats = None;
 
@@ -687,6 +725,8 @@ impl Supervisor {
     fn readable(&mut self, fd: RawFd) {
         if fd == self.listener.as_raw_fd() {
             self.accept();
+        } else if self.da.as_ref().is_some_and(|(_, w)| w.as_raw_fd() == fd) {
+            self.volume_events();
         } else if let Some(i) = self.kids.iter().position(|k| k.proc.as_ref().is_some_and(|p| p.sock_open && p.sock.as_raw_fd() == fd)) {
             self.drain_socket(i);
         } else if let Some(cid) = self.clients.iter().find(|(_, c)| c.stream.as_raw_fd() == fd).map(|(id, _)| *id) {
@@ -749,12 +789,19 @@ impl Supervisor {
         let name = self.kids[i].conf.name.clone();
         match protocol::decode::<FromChild>(line) {
             Ok(FromChild::Ready { mountpoint, external_uuid }) => {
+                let external_uuid_copy = external_uuid.clone();
                 log::info!(
                     "'{name}' is mounted at {mountpoint}{}",
                     external_uuid.map(|u| format!(" (drive {u})")).unwrap_or_default()
                 );
                 if matches!(self.kids[i].state, State::Starting) {
                     self.kids[i].state = State::Running;
+                }
+                self.kids[i].uuid = external_uuid_copy;
+                if self.da.is_some()
+                    && let Some(p) = self.kids[i].proc.as_mut()
+                {
+                    send(p, &ToChild::DriveWatch);
                 }
                 self.resolve(i, Wait::Start, &Reply::Ok);
             }
@@ -794,6 +841,7 @@ impl Supervisor {
                 }
             }
             Ok(FromChild::Drained) => self.resolve(i, Wait::Drain, &Reply::Ok),
+            Ok(FromChild::EjectOk) => self.eject_answered(&name),
             Ok(FromChild::DriveAbsent) => self.resolve(i, Wait::Drain, &Reply::DriveAbsent),
             Ok(FromChild::Error { message }) => {
                 log::warn!("'{name}' reported an error: {message}");
@@ -991,6 +1039,90 @@ impl Supervisor {
             }
         }
         k.waiters.push((cid, Wait::Start));
+    }
+}
+
+// ------------------------------------------------------------------ volumes
+
+impl Supervisor {
+    /// Handle what the DiskArbitration thread has posted.
+    fn volume_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some((rx, wake)) = &self.da {
+            let mut buf = [0u8; 256];
+            unsafe { libc::read(wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                diskarb::Event::Changed(u) => {
+                    let uuid = fmt_uuid(&u);
+                    for k in &mut self.kids {
+                        // Mounts that have not learned their drive yet ask too.
+                        if let Some(p) = k.proc.as_mut()
+                            && k.uuid.as_ref().is_none_or(|x| *x == uuid)
+                        {
+                            send(p, &ToChild::DriveChanged { uuid: uuid.clone() });
+                        }
+                    }
+                }
+                diskarb::Event::Unmount { uuid, done } => {
+                    let uuid = fmt_uuid(&uuid);
+                    let mut waiting = Vec::new();
+                    for k in &mut self.kids {
+                        if k.uuid.as_deref() == Some(uuid.as_str())
+                            && let Some(p) = k.proc.as_mut()
+                            && p.sock_open
+                        {
+                            send(p, &ToChild::PrepareEject { uuid: uuid.clone() });
+                            waiting.push(k.conf.name.clone());
+                        }
+                    }
+                    if waiting.is_empty() {
+                        let _ = done.try_send(());
+                        continue;
+                    }
+                    log::info!("volume {uuid} is being ejected; letting {} finish copying to it", waiting.join(", "));
+                    self.ejects.push(PendingEject {
+                        uuid,
+                        done,
+                        waiting,
+                        deadline: Instant::now() + diskarb::APPROVAL_WAIT,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `name` answered `eject-ok` (or exited): approve ejects it was the
+    /// last one holding up.
+    fn eject_answered(&mut self, name: &str) {
+        for e in &mut self.ejects {
+            e.waiting.retain(|n| n != name);
+        }
+        self.ejects.retain(|e| {
+            if e.waiting.is_empty() {
+                log::info!("volume {}: every mount on it is ready; the eject goes ahead", e.uuid);
+                let _ = e.done.try_send(());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn eject_deadlines(&mut self) {
+        let now = Instant::now();
+        self.ejects.retain(|e| {
+            if now < e.deadline {
+                return true;
+            }
+            log::warn!("volume {}: {} did not answer in time; the eject goes ahead", e.uuid, e.waiting.join(", "));
+            let _ = e.done.try_send(());
+            false
+        });
     }
 }
 

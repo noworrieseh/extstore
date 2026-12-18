@@ -47,6 +47,9 @@ pub enum FromChild {
     Drained,
     /// Reply to `drain`: the drive is not connected, so it cannot be.
     DriveAbsent,
+    /// Reply to `prepare-eject`: nothing is being copied to the drive, and
+    /// nothing new will be for a while.
+    EjectOk,
     /// Reply: the request failed or was not understood.
     Error { message: String },
 }
@@ -60,6 +63,15 @@ pub enum ToChild {
     /// Apply the whole journal to the drive; answered `drained`, or
     /// `drive-absent` if the drive is (or goes) away first.
     Drain,
+    /// The supervisor watches volumes (DiskArbitration) and will send
+    /// `drive-changed`: the mount can poll for its drive less often.
+    DriveWatch,
+    /// A volume with this UUID appeared, went, or was mounted or unmounted:
+    /// check the drive now.
+    DriveChanged { uuid: String },
+    /// The volume with this UUID is about to be ejected: finish the copy in
+    /// progress, start no new ones, then answer `eject-ok`.
+    PrepareEject { uuid: String },
 }
 
 /// One message as a line, newline included.
@@ -100,12 +112,19 @@ mod tests {
             FromChild::Busy,
             FromChild::Drained,
             FromChild::DriveAbsent,
+            FromChild::EjectOk,
             FromChild::Error { message: "unknown message".into() },
         ];
         for m in all {
             assert_eq!(decode::<FromChild>(&encode(&m)).unwrap(), m);
         }
-        for m in [ToChild::Stop, ToChild::Drain] {
+        for m in [
+            ToChild::Stop,
+            ToChild::Drain,
+            ToChild::DriveWatch,
+            ToChild::DriveChanged { uuid: "6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into() },
+            ToChild::PrepareEject { uuid: "6F1C2A4B-0D3E-4F5A-8B9C-0123456789AB".into() },
+        ] {
             assert_eq!(decode::<ToChild>(&encode(&m)).unwrap(), m);
         }
         assert_eq!(encode(&FromChild::DriveAbsent), "{\"msg\":\"drive-absent\"}\n");
@@ -114,6 +133,7 @@ mod tests {
     #[test]
     fn unknown_or_bad_lines() {
         assert!(decode::<ToChild>("{\"msg\":\"set-limits\",\"max_local\":1}").is_err());
+        assert_eq!(encode(&ToChild::PrepareEject { uuid: "U".into() }), "{\"msg\":\"prepare-eject\",\"uuid\":\"U\"}\n");
         assert!(decode::<ToChild>("not json").is_err());
         assert!(decode::<FromChild>("{}").is_err());
     }

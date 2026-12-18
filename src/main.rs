@@ -6,6 +6,7 @@ mod config;
 mod control;
 mod daemon;
 mod darwin;
+mod diskarb;
 mod external;
 mod fs;
 mod fuse_sys;
