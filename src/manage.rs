@@ -292,6 +292,28 @@ pub fn restart(a: NameArgs) -> ExitCode {
     }
 }
 
+pub fn reload() -> ExitCode {
+    let home = match home() {
+        Ok(h) => h,
+        Err(c) => return c,
+    };
+    match ask(&home, Request::Reload, Some(Duration::from_secs(30))) {
+        Err(c) => c,
+        Ok(None) => fail("the supervisor is not running"),
+        Ok(Some(Reply::Reloaded { changes })) => {
+            if changes.is_empty() {
+                println!("reloaded; nothing changed");
+            }
+            for c in changes {
+                println!("{c}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Some(Reply::Error { message })) => fail(format!("the config was not applied: {message}")),
+        Ok(Some(r)) => fail(format!("unexpected answer: {r:?}")),
+    }
+}
+
 // ------------------------------------------------------------------ remove
 
 fn journal_pending(state: &Path) -> usize {
@@ -339,7 +361,7 @@ pub fn remove(a: RemoveArgs) -> ExitCode {
             Err(c) => return c,
         };
         let running = match &status {
-            Some(Reply::Status { mounts }) => mounts.iter().any(|s| s.name == m.name && s.pid.is_some()),
+            Some(Reply::Status { mounts, .. }) => mounts.iter().any(|s| s.name == m.name && s.pid.is_some()),
             _ => false,
         };
         if restore {
@@ -523,14 +545,28 @@ pub fn status(a: StatusArgs) -> ExitCode {
         Ok(h) => h,
         Err(c) => return c,
     };
+    let (live, config_error): (Option<Vec<MountStatus>>, Option<String>) =
+        match ask(&home, Request::Status, Some(Duration::from_secs(10))) {
+            Ok(Some(Reply::Status { mounts, config_error })) => (Some(mounts), config_error),
+            Ok(_) => (None, None),
+            Err(c) => return c,
+        };
     let cfg = match Config::load_default(&home) {
         Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    let live: Option<Vec<MountStatus>> = match ask(&home, Request::Status, Some(Duration::from_secs(10))) {
-        Ok(Some(Reply::Status { mounts })) => Some(mounts),
-        Ok(_) => None,
-        Err(c) => return c,
+        // A broken config file: still show what the supervisor is running.
+        Err(e) => match live {
+            Some(mounts) if !a.json => {
+                println!("supervisor: running");
+                println!("config:     NOT APPLIED, the mounts run with the last valid one: {e}");
+                for s in mounts.iter().filter(|s| a.name.as_ref().is_none_or(|n| *n == s.name)) {
+                    println!("{}", s.name);
+                    println!("  state           {}{}", s.state, s.pid.map(|p| format!(", pid {p}")).unwrap_or_default());
+                    println!("  mount point     {}", s.mountpoint);
+                }
+                return ExitCode::SUCCESS;
+            }
+            _ => return fail(e),
+        },
     };
     let mounts: Vec<&MountConf> = cfg.mounts.iter().filter(|m| a.name.as_ref().is_none_or(|n| *n == m.name)).collect();
     if let Some(n) = &a.name
@@ -568,6 +604,9 @@ pub fn status(a: StatusArgs) -> ExitCode {
     match &live {
         Some(_) => println!("supervisor: running"),
         None => println!("supervisor: not running (start it with `extstore daemon`)"),
+    }
+    if let Some(e) = &config_error {
+        println!("config:     NOT APPLIED, the mounts run with the last valid one: {e}");
     }
     if out.is_empty() {
         println!("no mounts in {}", conf::path_in(&home).display());

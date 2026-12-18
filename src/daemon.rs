@@ -11,6 +11,12 @@
 //! supervisor's own log is `supervisor.log` next to `config.toml`. Both
 //! rotate by size.
 //!
+//! The config file is checked every tick; once a change has been stable
+//! for half a second (or on SIGHUP, or `extstore reload`) it is reloaded:
+//! only the mounts whose entry changed are started, stopped or restarted
+//! (see `reconcile`). A config that does not parse or validate is not
+//! applied; the running mounts carry on and `status` shows the error.
+//!
 //! Restart policy, by how a child exited:
 //!
 //! | exit | action |
@@ -68,6 +74,10 @@ enum StopMode {
     User { force: bool },
     /// `extstore restart`: start again once it has exited.
     Restart,
+    /// The config changed: a busy child stays up and the stop is retried
+    /// every few seconds; once it has exited it is started again from the
+    /// new entry (`then_start`) or left stopped.
+    Reconfig { then_start: bool },
 }
 
 /// A control client waiting for something to happen to a mount.
@@ -86,6 +96,8 @@ struct Proc {
     started: Instant,
     stop_sent: Option<Instant>,
     stop_mode: Option<StopMode>,
+    /// A config-driven stop found it busy: try again at this time.
+    retry_stop: Option<Instant>,
     termed: bool,
 }
 
@@ -98,6 +110,8 @@ struct Kid {
     drive: Option<bool>,
     stats: Option<(u64, Option<u64>)>,
     waiters: Vec<(u64, Wait)>,
+    /// No longer in the config: dropped once its process has exited.
+    gone: bool,
 }
 
 impl Kid {
@@ -111,6 +125,7 @@ impl Kid {
             drive: None,
             stats: None,
             waiters: Vec::new(),
+            gone: false,
         }
     }
 }
@@ -134,7 +149,27 @@ struct Supervisor {
     clients: HashMap<u64, Client>,
     next_client: u64,
     shutting_down: bool,
+    /// The config file as last read, and a change waiting to settle.
+    config_stamp: Option<Stamp>,
+    pending_stamp: Option<(Option<Stamp>, Instant)>,
+    /// Why the file on disk is not the config in effect.
+    config_error: Option<String>,
 }
+
+/// What identifies a version of the config file: (mtime s, ns, size, inode).
+type Stamp = (i64, i64, u64, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
+}
+
+/// A changed config file is reloaded once it has looked the same this long
+/// (so a file being written is not read half-way).
+const SETTLE: Duration = Duration::from_millis(500);
+/// Between attempts to stop a busy mount whose entry changed.
+const RECONFIG_RETRY: Duration = Duration::from_secs(5);
 
 // ------------------------------------------------------------------ kqueue
 
@@ -208,6 +243,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
         Err(e) => return fail(1, format!("{}: {e}", root.join(LOCK_FILE).display())),
     };
     let config_file = args.config.clone().unwrap_or_else(|| conf::path_in(&home));
+    let config_stamp = stamp(&config_file);
     let cfg = match load_config(&config_file, &home) {
         Ok(c) => c,
         Err(e) => return fail(EXIT_CONFIG, e),
@@ -290,6 +326,9 @@ pub fn run(args: DaemonArgs) -> ExitCode {
         clients: HashMap::new(),
         next_client: 1,
         shutting_down: false,
+        config_stamp,
+        pending_stamp: None,
+        config_error: None,
     };
     sup.run_loop();
     let _ = std::fs::remove_file(&sup.socket_path);
@@ -354,13 +393,19 @@ impl Supervisor {
                     }
                 }
             }
-            libc::SIGHUP => log::info!("SIGHUP: configuration reload is not available yet; ignoring"),
+            libc::SIGHUP if !self.shutting_down => {
+                let _ = self.reload("SIGHUP");
+            }
             _ => {}
         }
     }
 
     fn tick(&mut self) {
         self.reap();
+        self.drop_gone();
+        if !self.shutting_down {
+            self.check_config_file();
+        }
         let now = Instant::now();
         for i in 0..self.kids.len() {
             if !self.shutting_down && matches!(self.kids[i].state, State::Waiting(at) if now >= at) {
@@ -377,8 +422,17 @@ impl Supervisor {
                     p.stop_sent.get_or_insert(now);
                 }
             }
-            // Escalate a stop that is taking too long. A user's unforced
-            // stop of a busy mount was already called off (see `message`).
+            // Retry a config-driven stop that found the mount busy.
+            let k = &mut self.kids[i];
+            if let Some(p) = &mut k.proc
+                && p.retry_stop.is_some_and(|t| now >= t)
+            {
+                p.retry_stop = None;
+                p.stop_sent = Some(now);
+                send(p, &ToChild::Stop);
+            }
+            // Escalate a stop that is taking too long. A busy mount answers
+            // `busy`, which clears `stop_sent` (see `message`).
             let k = &mut self.kids[i];
             if let Some(p) = &mut k.proc
                 && let Some(t) = p.stop_sent
@@ -463,6 +517,7 @@ impl Supervisor {
             started: Instant::now(),
             stop_sent: None,
             stop_mode: None,
+            retry_stop: None,
             termed: false,
         })
     }
@@ -516,8 +571,10 @@ impl Supervisor {
 
         if self.shutting_down || matches!(stop_mode, Some(StopMode::User { .. } | StopMode::Shutdown)) {
             self.kids[i].state = State::Stopped;
-        } else if stop_mode == Some(StopMode::Restart) {
+        } else if matches!(stop_mode, Some(StopMode::Restart | StopMode::Reconfig { then_start: true })) {
             self.restart_now(i);
+        } else if stop_mode == Some(StopMode::Reconfig { then_start: false }) {
+            self.kids[i].state = State::Stopped;
         } else {
             let k = &mut self.kids[i];
             match status.code() {
@@ -550,7 +607,11 @@ impl Supervisor {
                 (Wait::Stop, _) => self.reply(cid, &Reply::Ok),
                 (Wait::Drain, _) => self.reply(cid, &Reply::Error { message: format!("'{name}' exited ({how})") }),
                 // Restarting: still waiting for it to come up.
-                (Wait::Start, State::Waiting(_)) if stop_mode == Some(StopMode::Restart) => keep.push((cid, w)),
+                (Wait::Start, State::Waiting(_))
+                    if matches!(stop_mode, Some(StopMode::Restart | StopMode::Reconfig { then_start: true })) =>
+                {
+                    keep.push((cid, w))
+                }
                 (Wait::Start, State::Failed(why)) => self.reply(cid, &Reply::Error { message: why.clone() }),
                 (Wait::Start, State::Waiting(at)) => {
                     let secs = at.saturating_duration_since(Instant::now()).as_secs();
@@ -721,6 +782,14 @@ impl Supervisor {
                         self.resolve(i, Wait::Stop, &Reply::Busy);
                         self.resolve(i, Wait::Start, &Reply::Busy);
                     }
+                    Some(StopMode::Reconfig { .. }) => {
+                        log::info!(
+                            "'{name}' is busy (files open); its config changed, trying again in {}s",
+                            RECONFIG_RETRY.as_secs()
+                        );
+                        p.stop_sent = None;
+                        p.retry_stop = Some(Instant::now() + RECONFIG_RETRY);
+                    }
                     _ => log::info!("'{name}' is busy (files open); waiting for it to stop"),
                 }
             }
@@ -831,8 +900,9 @@ impl Supervisor {
         }
         match req {
             Request::Status => {
-                let mounts = self.kids.iter().map(status_of).collect();
-                self.reply(cid, &Reply::Status { mounts });
+                let mounts = self.kids.iter().filter(|k| !k.gone || k.proc.is_some()).map(status_of).collect();
+                let config_error = self.config_error.clone();
+                self.reply(cid, &Reply::Status { mounts, config_error });
             }
             Request::Start { name } => self.req_start(cid, &name),
             Request::Stop { name, force } => match self.kid(&name) {
@@ -864,6 +934,10 @@ impl Supervisor {
                 }
                 Some(_) => self.reply(cid, &Reply::Error { message: format!("'{name}' is not running") }),
                 None => self.reply(cid, &Reply::Error { message: format!("no mount named '{name}'") }),
+            },
+            Request::Reload => match self.reload("requested") {
+                Ok(changes) => self.reply(cid, &Reply::Reloaded { changes }),
+                Err(message) => self.reply(cid, &Reply::Error { message }),
             },
             Request::Forget { name } => match self.kid(&name) {
                 Some(i) if self.kids[i].proc.is_some() => {
@@ -917,6 +991,179 @@ impl Supervisor {
             }
         }
         k.waiters.push((cid, Wait::Start));
+    }
+}
+
+// ------------------------------------------------------------------ reload
+
+/// Whether a change from `a` to `b` needs the mount restarted: anything
+/// that ends up on the child's command line.
+fn needs_restart(a: &MountConf, b: &MountConf) -> bool {
+    a.child_args() != b.child_args()
+}
+
+impl Supervisor {
+    /// Reload when the config file has changed and settled.
+    fn check_config_file(&mut self) {
+        let now_stamp = stamp(&self.config_file);
+        if now_stamp == self.config_stamp {
+            self.pending_stamp = None;
+            return;
+        }
+        match self.pending_stamp {
+            Some((s, since)) if s == now_stamp => {
+                if since.elapsed() >= SETTLE {
+                    self.pending_stamp = None;
+                    let _ = self.reload("the config file changed");
+                }
+            }
+            _ => self.pending_stamp = Some((now_stamp, Instant::now())),
+        }
+    }
+
+    /// Re-read the config and apply it. Returns what changed.
+    fn reload(&mut self, why: &str) -> Result<Vec<String>, String> {
+        self.config_stamp = stamp(&self.config_file);
+        let cfg = match load_config(&self.config_file, &self.home) {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("reload ({why}): not applied, the running mounts are unchanged: {e}");
+                self.config_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        if self.config_error.take().is_some() {
+            log::info!("the config file is valid again");
+        }
+        self.log_max = cfg.log_max_size;
+        self.log_keep = cfg.log_keep;
+        let changes = self.reconcile(&cfg);
+        if changes.is_empty() {
+            log::info!("reload ({why}): nothing changed");
+        }
+        for c in &changes {
+            log::info!("reload ({why}): {c}");
+        }
+        Ok(changes)
+    }
+
+    /// Bring the running mounts in line with `cfg`.
+    fn reconcile(&mut self, cfg: &Config) -> Vec<String> {
+        let mut changes = Vec::new();
+        let now = Instant::now();
+        // Gone from the config.
+        for i in 0..self.kids.len() {
+            if self.kids[i].gone || cfg.mount(&self.kids[i].conf.name).is_some() {
+                continue;
+            }
+            self.kids[i].gone = true;
+            let name = self.kids[i].conf.name.clone();
+            if self.kids[i].proc.is_some() {
+                changes.push(format!("'{name}': removed from the config; stopping it"));
+                self.stop(i, StopMode::Reconfig { then_start: false });
+            } else {
+                changes.push(format!("'{name}': removed from the config"));
+            }
+        }
+        for m in &cfg.mounts {
+            let Some(i) = self.kid(&m.name).filter(|i| !self.kids[*i].gone) else {
+                let state = if m.removing {
+                    State::Failed("being removed (`extstore remove` did not finish)".into())
+                } else if m.enabled {
+                    State::Waiting(now)
+                } else {
+                    State::Stopped
+                };
+                changes.push(format!(
+                    "'{}': added{}",
+                    m.name,
+                    if matches!(state, State::Waiting(_)) { "; starting it" } else { " (not started)" }
+                ));
+                // A gone kid with the same name still exiting keeps its slot.
+                if let Some(j) = self.kid(&m.name) {
+                    self.kids[j].gone = false;
+                    self.kids[j].conf = m.clone();
+                    if self.kids[j].proc.is_some() {
+                        // It is stopping; start it again from the new entry.
+                        if let Some(p) = self.kids[j].proc.as_mut() {
+                            p.stop_mode = Some(StopMode::Reconfig { then_start: m.enabled && !m.removing });
+                        }
+                    } else {
+                        self.kids[j].state = state;
+                    }
+                } else {
+                    self.kids.push(Kid::new(m.clone(), state));
+                }
+                continue;
+            };
+            let old = self.kids[i].conf.clone();
+            if old == *m {
+                continue;
+            }
+            let running = self.kids[i].proc.is_some();
+            let k = &mut self.kids[i];
+            k.conf = m.clone();
+            if m.removing {
+                if !running {
+                    k.state = State::Failed("being removed".into());
+                }
+                continue; // `extstore remove` drives the rest
+            }
+            if !m.enabled {
+                if running {
+                    changes.push(format!("'{}': disabled; stopping it", m.name));
+                    self.stop(i, StopMode::Reconfig { then_start: false });
+                } else {
+                    if matches!(k.state, State::Waiting(_)) {
+                        k.state = State::Stopped;
+                    }
+                    changes.push(format!("'{}': disabled", m.name));
+                }
+                continue;
+            }
+            if running {
+                if needs_restart(&old, m) {
+                    changes.push(format!("'{}': changed; restarting it", m.name));
+                    self.stop(i, StopMode::Reconfig { then_start: true });
+                } else {
+                    changes.push(format!("'{}': updated (no restart needed)", m.name));
+                }
+                continue;
+            }
+            // Not running: an enabled mount that is stopped, failed or
+            // waiting starts afresh with the new entry.
+            let was = match &k.state {
+                State::Failed(_) => "failed",
+                State::Stopped if !old.enabled => "disabled",
+                State::Stopped => "stopped",
+                _ => "",
+            };
+            if was == "stopped" && old.enabled && !needs_restart(&old, m) {
+                // Unmounted by hand or `extstore stop` raced us: leave it.
+                changes.push(format!("'{}': updated", m.name));
+                continue;
+            }
+            k.crashes.clear();
+            k.backoff = Duration::from_secs(1);
+            k.state = State::Waiting(now);
+            changes.push(format!(
+                "'{}': {}; starting it",
+                m.name,
+                if was.is_empty() { "changed".to_string() } else { format!("changed (was {was})") }
+            ));
+        }
+        changes
+    }
+
+    /// Drop mounts that left the config once their process is gone.
+    fn drop_gone(&mut self) {
+        while let Some(i) = self.kids.iter().position(|k| k.gone && k.proc.is_none()) {
+            let k = self.kids.remove(i);
+            log::info!("'{}' is no longer managed", k.conf.name);
+            for (c, _) in k.waiters {
+                self.reply(c, &Reply::Error { message: format!("'{}' was removed from the config", k.conf.name) });
+            }
+        }
     }
 }
 

@@ -62,6 +62,8 @@ pub enum Request {
     Drain { name: String },
     /// Drop a mount that is no longer in the config (it must be stopped).
     Forget { name: String },
+    /// Re-read the config and apply what changed.
+    Reload,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -71,7 +73,14 @@ pub enum Reply {
     Busy,
     DriveAbsent,
     Error { message: String },
-    Status { mounts: Vec<MountStatus> },
+    Status {
+        mounts: Vec<MountStatus>,
+        /// Why the config file on disk is not the one in effect, if it is not.
+        #[serde(default)]
+        config_error: Option<String>,
+    },
+    /// Reply to `reload`: what it did, one line per mount that changed.
+    Reloaded { changes: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -125,6 +134,7 @@ mod tests {
             Request::Restart { name: "a".into() },
             Request::Drain { name: "a".into() },
             Request::Forget { name: "a".into() },
+            Request::Reload,
         ] {
             assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         }
@@ -140,7 +150,14 @@ mod tests {
                 journal_pending: Some(0),
                 local_bytes: None,
             }],
+            config_error: Some("bad".into()),
         };
+        assert_eq!(serde_json::from_str::<Reply>(&serde_json::to_string(&st).unwrap()).unwrap(), st);
+        let r = Reply::Reloaded { changes: vec!["'a': added".into()] };
+        assert_eq!(serde_json::from_str::<Reply>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+        // A status from a supervisor without the field still parses.
+        let old = r#"{"reply":"status","mounts":[]}"#;
+        assert_eq!(serde_json::from_str::<Reply>(old).unwrap(), Reply::Status { mounts: vec![], config_error: None });
         assert_eq!(serde_json::from_str::<Reply>(&serde_json::to_string(&st).unwrap()).unwrap(), st);
     }
 

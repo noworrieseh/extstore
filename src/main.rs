@@ -73,6 +73,10 @@ enum Cmd {
     Restart(NameArgs),
     /// Show the configured mounts and their state.
     Status(StatusArgs),
+    /// Make the supervisor re-read config.toml now (it also notices edits
+    /// on its own, and on SIGHUP). Only mounts whose entry changed are
+    /// started, stopped or restarted.
+    Reload,
     /// Always keep files or folders on the internal drive (the same as
     /// `xattr -w org.extstore.pinned 1 PATH`). A pinned folder covers
     /// everything below it, including files created later. Pinned files are
@@ -288,6 +292,7 @@ fn main() -> ExitCode {
         Some(Cmd::Stop(a)) => manage::stop(a),
         Some(Cmd::Restart(a)) => manage::restart(a),
         Some(Cmd::Status(a)) => manage::status(a),
+        Some(Cmd::Reload) => manage::reload(),
         Some(Cmd::Pin(a)) => pincmd::pin(a, true),
         Some(Cmd::Unpin(a)) => pincmd::pin(a, false),
         Some(Cmd::Pins(a)) => pincmd::pins(a),
